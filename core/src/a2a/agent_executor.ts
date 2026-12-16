@@ -16,6 +16,11 @@ import {Event as AdkEvent} from '../events/event.js';
 import {isRunner, Runner, RunnerConfig} from '../runner/runner.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
+import {
+  assertAllowedContentFileUris,
+  assertAllowedInboundUserParts,
+  type FileUriPolicy,
+} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {
   createTask,
@@ -26,6 +31,7 @@ import {
 import {
   type AdkEventToA2AEventsConverter,
   convertEventToA2AEvents,
+  resolveFileUriPolicy,
 } from './event_converter_utils.js';
 import {
   getFinalTaskStatusUpdate,
@@ -115,6 +121,11 @@ export interface AgentExecutorConfig {
    * {@link A2AEvent} values.
    */
   eventConverter?: AdkEventToA2AEventsConverter;
+  /**
+   * Policy deciding whether inbound `fileData.fileUri` references from A2A
+   * callers may reach the runner. Defaults to `denyAllFileUris`.
+   */
+  fileUriPolicy?: FileUriPolicy;
 }
 
 /**
@@ -123,8 +134,14 @@ export interface AgentExecutorConfig {
 export class A2AAgentExecutor implements AgentExecutor {
   private runnerPromise?: Promise<Runner>;
   private warnedUnauthenticatedUserName = false;
+  private readonly fileUriPolicy: FileUriPolicy;
 
-  constructor(private readonly config: AgentExecutorConfig) {}
+  constructor(private readonly config: AgentExecutorConfig) {
+    this.fileUriPolicy = resolveFileUriPolicy(
+      config.fileUriPolicy,
+      'A2AAgentExecutor fileUriPolicy',
+    );
+  }
 
   async execute(
     ctx: RequestContext,
@@ -138,6 +155,7 @@ export class A2AAgentExecutor implements AgentExecutor {
     const adkRunner = await this.resolveRunner();
     let executorContext: ExecutorContext | undefined;
     let runRequest: AgentRunRequest | undefined;
+    let validatedNewMessage: Content | undefined;
     let taskPublished = Boolean(ctx.task);
 
     try {
@@ -157,6 +175,22 @@ export class A2AAgentExecutor implements AgentExecutor {
       if (ignoredUnauthenticatedUserName && userId === defaultUserId) {
         this.warnUnauthenticatedUserNameOnce();
       }
+
+      validatedNewMessage =
+        runRequest.newMessage !== undefined
+          ? {...runRequest.newMessage, role: 'user'}
+          : undefined;
+      const genAIUserMessage: Content = validatedNewMessage ?? {
+        role: 'user',
+        parts: [],
+      };
+      assertAllowedInboundUserParts(genAIUserMessage);
+      await assertAllowedContentFileUris(genAIUserMessage, this.fileUriPolicy, {
+        source: 'a2a',
+        appName: adkRunner.appName,
+        userId,
+        ...(runRequest.sessionId ? {sessionId: runRequest.sessionId} : {}),
+      });
 
       const session = await adkRunner.sessionService.getOrCreateSession({
         appName: adkRunner.appName,
@@ -183,10 +217,6 @@ export class A2AAgentExecutor implements AgentExecutor {
         remoteDelivered: true,
       };
       const a2aMetadata = runConfig.a2aMetadata;
-      const genAIUserMessage: Content = runRequest.newMessage ?? {
-        role: a2aUserMessage.role === 'user' ? 'user' : 'model',
-        parts: [],
-      };
       executorContext = createExecutorContext({
         session,
         userContent: genAIUserMessage,
@@ -220,7 +250,7 @@ export class A2AAgentExecutor implements AgentExecutor {
         return;
       }
 
-      if (!ctx.task) {
+      if (!taskPublished) {
         eventBus.publish(
           createTask({
             taskId: ctx.taskId,
@@ -249,8 +279,8 @@ export class A2AAgentExecutor implements AgentExecutor {
           ...(runRequest.invocationId !== undefined
             ? {invocationId: runRequest.invocationId}
             : {}),
-          ...(runRequest.newMessage !== undefined
-            ? {newMessage: runRequest.newMessage}
+          ...(validatedNewMessage !== undefined
+            ? {newMessage: validatedNewMessage}
             : {}),
           ...(runRequest.stateDelta !== undefined
             ? {stateDelta: runRequest.stateDelta}
@@ -297,8 +327,8 @@ export class A2AAgentExecutor implements AgentExecutor {
         appName: adkRunner.appName,
         readonlyState: {},
         events: [],
-        userContent: runRequest?.newMessage ?? {
-          role: a2aUserMessage.role === 'user' ? 'user' : 'model',
+        userContent: validatedNewMessage ?? {
+          role: 'user',
           parts: [],
         },
         requestContext: ctx,
@@ -318,6 +348,7 @@ export class A2AAgentExecutor implements AgentExecutor {
             metadata: sessionMetadata,
           }),
         );
+        taskPublished = true;
       }
 
       await this.publishFinalTaskStatus({

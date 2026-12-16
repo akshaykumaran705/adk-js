@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {AgentCard, Task, TaskStatusUpdateEvent} from '@a2a-js/sdk';
+import type {
+  AgentCard,
+  Message,
+  Task,
+  TaskStatusUpdateEvent,
+} from '@a2a-js/sdk';
 import {
   Client,
   ClientFactory,
@@ -15,6 +20,7 @@ import {
   type A2APartToGenAIPartConverter,
   type A2AStreamEventData,
   AgentTool,
+  allowFileUriPrefixes,
   createEvent,
   createSession,
   Event,
@@ -67,6 +73,35 @@ function clientFactoryWithFetch(fetchImpl: typeof fetch): ClientFactory {
       transports: [new JsonRpcTransportFactory({fetchImpl})],
     }),
   );
+}
+
+function clientFactoryForResponses(
+  responses: readonly A2AStreamEventData[],
+  streaming: boolean,
+): ClientFactory {
+  return clientFactoryWithFetch(async (_url, init) => {
+    const parsed: unknown = JSON.parse(String(init?.body));
+    const id =
+      typeof parsed === 'object' && parsed !== null && 'id' in parsed
+        ? parsed.id
+        : 1;
+    if (streaming) {
+      const sse = responses
+        .map(
+          (result) =>
+            `data: ${JSON.stringify({jsonrpc: '2.0', id, result})}\n\n`,
+        )
+        .join('');
+      return new Response(sse, {
+        status: 200,
+        headers: {'content-type': 'text/event-stream'},
+      });
+    }
+    return new Response(
+      JSON.stringify({jsonrpc: '2.0', id, result: responses[0]}),
+      {status: 200, headers: {'content-type': 'application/json'}},
+    );
+  });
 }
 
 async function runWithRunner(agent: RemoteA2AAgent): Promise<Event[]> {
@@ -1912,35 +1947,6 @@ describe('RemoteA2AAgent', () => {
   });
 
   describe('in-progress task and status thought marking', () => {
-    function clientFactoryForResponses(
-      responses: readonly A2AStreamEventData[],
-      streaming: boolean,
-    ): ClientFactory {
-      return clientFactoryWithFetch(async (_url, init) => {
-        const parsed: unknown = JSON.parse(String(init?.body));
-        const id =
-          typeof parsed === 'object' && parsed !== null && 'id' in parsed
-            ? parsed.id
-            : 1;
-        if (streaming) {
-          const sse = responses
-            .map(
-              (result) =>
-                `data: ${JSON.stringify({jsonrpc: '2.0', id, result})}\n\n`,
-            )
-            .join('');
-          return new Response(sse, {
-            status: 200,
-            headers: {'content-type': 'text/event-stream'},
-          });
-        }
-        return new Response(
-          JSON.stringify({jsonrpc: '2.0', id, result: responses[0]}),
-          {status: 200, headers: {'content-type': 'application/json'}},
-        );
-      });
-    }
-
     it.each<{state: 'submitted' | 'working'; streaming: boolean}>([
       {state: 'submitted', streaming: true},
       {state: 'submitted', streaming: false},
@@ -2126,5 +2132,242 @@ describe('RemoteA2AAgent', () => {
         ]);
       },
     );
+  });
+
+  describe('RPC redirect rejection and peer fileUriPolicy enforcement', () => {
+    it.each([true, false])(
+      'refuses HTTP 302 redirects on RPC fetches (streaming=%s)',
+      async (streaming) => {
+        let redirectTargetHits = 0;
+        const baseUrl = await listen((req, res) => {
+          if (req.url === '/redirect-target') {
+            redirectTargetHits++;
+            res.writeHead(200, {'content-type': 'application/json'});
+            res.end(JSON.stringify({jsonrpc: '2.0', id: 1, result: null}));
+            return;
+          }
+          res.writeHead(302, {Location: '/redirect-target'});
+          res.end();
+        });
+
+        const agent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({
+            url: `${baseUrl}/rpc`,
+            capabilities: {streaming},
+          }),
+        });
+
+        const events = await collect(
+          agent.runAsync(buildContext({agent, events: [USER_PING]})),
+        );
+
+        expect(redirectTargetHits).toBe(0);
+        expect(events).toHaveLength(1);
+        expect(events[0].errorMessage).toContain('A2A request failed');
+      },
+    );
+
+    it.each([true, false])(
+      'blocks peer FilePart and nested functionResponse fileData by default while preserving inlineData (streaming=%s)',
+      async (streaming) => {
+        const response: Message = {
+          kind: 'message',
+          messageId: 'msg-peer-files',
+          role: 'agent',
+          parts: [
+            {
+              kind: 'file',
+              file: {
+                uri: 'gs://private-bucket/top.pdf',
+                mimeType: 'application/pdf',
+              },
+            },
+            {
+              kind: 'data',
+              data: {
+                id: 'call-1',
+                name: 'readTool',
+                response: {ok: true},
+                parts: [
+                  {inlineData: {data: 'aGk=', mimeType: 'text/plain'}},
+                  {
+                    fileData: {
+                      fileUri: 'gs://private-bucket/nested.txt',
+                      mimeType: 'text/plain',
+                    },
+                  },
+                ],
+              },
+              metadata: {adk_type: 'function_response'},
+            },
+          ],
+        };
+
+        const agent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({capabilities: {streaming}}),
+          clientFactory: clientFactoryForResponses([response], streaming),
+        });
+
+        const events = await collect(
+          agent.runAsync(buildContext({agent, events: [USER_PING]})),
+        );
+
+        expect(events).toHaveLength(1);
+        expect(events[0].content?.parts).toEqual([
+          {text: '[Blocked file URI]'},
+          {
+            functionResponse: {
+              id: 'call-1',
+              name: 'readTool',
+              response: {ok: true},
+              parts: [{inlineData: {data: 'aGk=', mimeType: 'text/plain'}}],
+            },
+          },
+          {text: '[Blocked file URI]'},
+        ]);
+      },
+    );
+
+    it.each([true, false])(
+      'permits matching peer file URIs via opt-in fileUriPolicy with A2A context (streaming=%s)',
+      async (streaming) => {
+        const seenPolicyCalls: unknown[] = [];
+        const basePolicy = allowFileUriPrefixes(['gs://public-bucket/']);
+        const response: Message = {
+          kind: 'message',
+          messageId: 'msg-peer-allow',
+          role: 'agent',
+          parts: [
+            {
+              kind: 'file',
+              file: {
+                uri: 'gs://public-bucket/ok.txt',
+                mimeType: 'text/plain',
+              },
+            },
+            {
+              kind: 'data',
+              data: {
+                id: 'call-2',
+                name: 'readTool',
+                response: {ok: true},
+                parts: [
+                  {
+                    fileData: {
+                      fileUri: 'gs://public-bucket/nested.txt',
+                      mimeType: 'text/plain',
+                    },
+                  },
+                ],
+              },
+              metadata: {adk_type: 'function_response'},
+            },
+          ],
+        };
+
+        const agent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({capabilities: {streaming}}),
+          clientFactory: clientFactoryForResponses([response], streaming),
+          fileUriPolicy: async (uri, context) => {
+            seenPolicyCalls.push({uri, context});
+            return basePolicy(uri, context);
+          },
+        });
+
+        const events = await collect(
+          agent.runAsync(buildContext({agent, events: [USER_PING]})),
+        );
+
+        expect(seenPolicyCalls).toEqual([
+          {
+            uri: 'gs://public-bucket/ok.txt',
+            context: {
+              source: 'a2a',
+              appName: 'caller-app',
+              userId: 'user-1',
+              sessionId: 'session-1',
+              mimeType: 'text/plain',
+            },
+          },
+          {
+            uri: 'gs://public-bucket/nested.txt',
+            context: {
+              source: 'a2a',
+              appName: 'caller-app',
+              userId: 'user-1',
+              sessionId: 'session-1',
+              mimeType: 'text/plain',
+            },
+          },
+        ]);
+        expect(events[0].content?.parts).toEqual([
+          {
+            fileData: {
+              fileUri: 'gs://public-bucket/ok.txt',
+              mimeType: 'text/plain',
+            },
+          },
+          {
+            functionResponse: {
+              id: 'call-2',
+              name: 'readTool',
+              response: {ok: true},
+              parts: [
+                {
+                  fileData: {
+                    fileUri: 'gs://public-bucket/nested.txt',
+                    mimeType: 'text/plain',
+                  },
+                },
+              ],
+            },
+          },
+        ]);
+      },
+    );
+
+    it('marks blocked peer fileData placeholder as thought on in-progress working status updates', async () => {
+      const statusUpdate: TaskStatusUpdateEvent = {
+        kind: 'status-update',
+        taskId: 'task-working',
+        contextId: 'ctx-working',
+        final: false,
+        status: {
+          state: 'working',
+          message: {
+            kind: 'message',
+            messageId: 'msg-working-file',
+            role: 'agent',
+            parts: [
+              {
+                kind: 'file',
+                file: {
+                  uri: 'gs://private-bucket/working.txt',
+                  mimeType: 'text/plain',
+                },
+              },
+            ],
+          },
+        },
+      };
+
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryForResponses([statusUpdate], true),
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+
+      expect(events).toHaveLength(1);
+      expect(events[0].content?.parts).toEqual([
+        {text: '[Blocked file URI]', thought: true},
+      ]);
+    });
   });
 });
