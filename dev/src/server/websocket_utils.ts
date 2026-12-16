@@ -9,6 +9,7 @@ import type {Modality} from '@google/genai';
 import type * as http from 'node:http';
 import type {Duplex} from 'node:stream';
 import {type RawData, WebSocket} from 'ws';
+import {isPlainRecord} from './record_utils.js';
 
 /** Maximum payload size accepted for a single or reassembled WebSocket message (16 MiB). */
 export const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
@@ -304,11 +305,7 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): Buffer {
  * to `LiveRequestQueue.send`.
  */
 export function isLiveRequestObject(value: unknown): value is LiveRequest {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
+  return isPlainRecord(value);
 }
 
 /** Normalizes a `ws` message payload (`RawData`) into a single `Buffer`. */

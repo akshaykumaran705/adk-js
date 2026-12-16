@@ -52,12 +52,19 @@ import {getServiceRegistry} from '../../src/cli/service_registry.js';
 import {runConformanceRecord} from '../../src/conformance/cli_record.js';
 import {runConformanceTest} from '../../src/conformance/cli_test.js';
 import {runIntegrationTests} from '../../src/integration/run_integration_tests.js';
-import {AdkApiServer} from '../../src/server/adk_api_server.js';
+import {
+  AdkApiServer,
+  ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+  type ServerOptions,
+} from '../../src/server/adk_api_server.js';
 import {AdkLogger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
 
-vi.mock('../../src/server/adk_api_server', () => {
+vi.mock('../../src/server/adk_api_server', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/server/adk_api_server.js')>();
   return {
+    ...actual,
     AdkApiServer: vi.fn(function () {
       return {
         start: vi.fn(),
@@ -4373,6 +4380,7 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allowed_file_uri_prefixes',
         'allowed_hosts',
         'artifact_service_uri',
         'auth_token',
@@ -4421,6 +4429,8 @@ describe('CLI Entrypoint', () => {
         '9001',
         '--allow_origins',
         'https://web.example.com',
+        '--allowed_file_uri_prefixes',
+        'gs://allowed-bucket/public/',
         '--allowed_hosts',
         'proxy.example.com',
         '--verbose',
@@ -4466,6 +4476,7 @@ describe('CLI Entrypoint', () => {
         serveDebugUI: true,
         allowOrigins: 'https://web.example.com',
         allowedHosts: ['proxy.example.com'],
+        fileUriPolicy: expect.any(Function),
         sessionService: expect.any(DatabaseSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
@@ -4496,6 +4507,7 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allowed_file_uri_prefixes',
         'allowed_hosts',
         'artifact_service_uri',
         'auth_token',
@@ -4543,6 +4555,8 @@ describe('CLI Entrypoint', () => {
         '9002',
         '--allow_origins',
         'https://api.example.com',
+        '--allowed_file_uri_prefixes',
+        'gs://allowed-bucket/public/',
         '--allowed_hosts',
         'gateway.example.com',
         '--verbose',
@@ -4585,6 +4599,7 @@ describe('CLI Entrypoint', () => {
         serveDebugUI: false,
         allowOrigins: 'https://api.example.com',
         allowedHosts: ['gateway.example.com'],
+        fileUriPolicy: expect.any(Function),
         sessionService: expect.any(DatabaseSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
@@ -4638,6 +4653,72 @@ describe('CLI Entrypoint', () => {
         }),
       );
     });
+
+    it.each(['web', 'api_server'] as const)(
+      'forwards trimmed fileUriPolicy for %s and omits it when flag is unset',
+      async (subcommand) => {
+        vi.stubEnv(
+          ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+          'gs://env-bucket/public/',
+        );
+        await parse([subcommand, './my-agents']);
+        const omittedCall = vi.mocked(AdkApiServer).mock
+          .calls[0]?.[0] as ServerOptions;
+        expect('fileUriPolicy' in omittedCall).toBe(false);
+
+        vi.mocked(AdkApiServer).mockClear();
+        await parse([
+          subcommand,
+          '--allowed-file-uri-prefixes',
+          ' gs://bucket-a/public/ , https://cdn.example.com/assets/ ',
+          './my-agents',
+        ]);
+        const passedCall = vi.mocked(AdkApiServer).mock
+          .calls[0]?.[0] as ServerOptions;
+        expect(passedCall.fileUriPolicy).toBeTypeOf('function');
+        expect(passedCall.fileUriPolicy?.('gs://bucket-a/public/doc.pdf')).toBe(
+          true,
+        );
+        expect(passedCall.fileUriPolicy?.('gs://other-bucket/doc.pdf')).toBe(
+          false,
+        );
+      },
+    );
+
+    it.each([
+      ['empty string', ''],
+      ['whitespace only', '   '],
+      ['trailing comma', 'gs://bucket-a/,'],
+      ['double comma', 'gs://bucket-a/,,gs://bucket-b/'],
+      ['dangerous scheme', 'file:///etc/'],
+    ])(
+      'exits with code 1 when --allowed_file_uri_prefixes has %s',
+      async (_label, badPrefixes) => {
+        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
+          throw new Error('process.exit');
+        });
+        const errorSpy = vi
+          .spyOn(AdkLogger.prototype, 'error')
+          .mockImplementation(() => {});
+        try {
+          for (const subcommand of ['web', 'api_server']) {
+            exitSpy.mockClear();
+            await expect(
+              parse([
+                subcommand,
+                '--allowed_file_uri_prefixes',
+                badPrefixes,
+                './my-agents',
+              ]),
+            ).rejects.toThrow('process.exit');
+            expect(exitSpy).toHaveBeenCalledWith(1);
+          }
+        } finally {
+          exitSpy.mockRestore();
+          errorSpy.mockRestore();
+        }
+      },
+    );
 
     it('aligns registered options and forwarded parameters for deploy cloud_run', async () => {
       const deployCmd = program.commands.find((c) => c.name() === 'deploy');

@@ -147,7 +147,6 @@ describe('validateAndNormalizeSessionEvents', () => {
       timestamp: 1234,
       finishReason: 'STOP',
       modelVersion: 'model-1',
-      interactionId: 'interaction-1',
       liveSessionId: 'live-1',
       turnComplete: true,
       isolationScope: 'scope-1',
@@ -164,6 +163,7 @@ describe('validateAndNormalizeSessionEvents', () => {
       liveSessionResumptionUpdate: {newHandle: 'handle'},
       goAway: {timeLeft: '1s'},
     });
+    expect(event.interactionId).toBeUndefined();
   });
 
   it('converts nested part keys to camelCase', () => {
@@ -463,4 +463,122 @@ describe('validateAndNormalizeSessionEvents', () => {
       ).toThrow(InputValidationError);
     },
   );
+
+  it.each([
+    ['camelCase interactionId', {interactionId: 'int-1'}],
+    ['snake_case interaction_id', {interaction_id: 'int-2'}],
+    [
+      'dual-spelling interactionId null and interaction_id set',
+      {interactionId: null, interaction_id: 'int-3'},
+    ],
+    [
+      'dual-spelling interactionId and interaction_id both set',
+      {interactionId: 'int-4a', interaction_id: 'int-4b'},
+    ],
+    ['non-string interaction_id', {interaction_id: 42}],
+  ])('silently drops %s', (_label, rawEvent) => {
+    const [event] = validateAndNormalizeSessionEvents([
+      {author: 'agent', ...rawEvent},
+    ]);
+    expect(event.interactionId).toBeUndefined();
+  });
+
+  it.each([
+    ['empty author', {author: ''}],
+    ['whitespace-only author', {author: '   '}],
+    ['control-char author', {author: 'user\x00'}],
+    ['system author', {author: 'System'}],
+    ['developer author', {author: 'DEVELOPER'}],
+    ['empty content.role', {author: 'agent', content: {role: ''}}],
+    ['whitespace content.role', {author: 'agent', content: {role: '  '}}],
+    ['control-char content.role', {author: 'agent', content: {role: 'user\n'}}],
+    ['system content.role', {author: 'agent', content: {role: 'system'}}],
+    [
+      'developer content.role',
+      {author: 'agent', content: {role: ' Developer '}},
+    ],
+    [
+      'non-user content.role under user author',
+      {author: 'user', content: {role: 'model', parts: [{text: 'hi'}]}},
+    ],
+    [
+      'uppercase USER content.role under user author',
+      {author: 'user', content: {role: 'USER', parts: [{text: 'hi'}]}},
+    ],
+    [
+      'functionCall under user author',
+      {
+        author: 'user',
+        content: {role: 'user', parts: [{functionCall: {name: 't', args: {}}}]},
+      },
+    ],
+    [
+      'dual-spelling function_call under user author',
+      {
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{functionCall: null, function_call: {name: 't', args: {}}}],
+        },
+      },
+    ],
+    [
+      'thought: true under user author',
+      {
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'x', thought: true}]},
+      },
+    ],
+    [
+      'functionCall under uppercase USER author with omitted role',
+      {
+        author: 'USER',
+        content: {parts: [{functionCall: {name: 't', args: {}}}]},
+      },
+    ],
+    [
+      'non-user content.role under padded user author',
+      {author: ' user ', content: {role: 'model', parts: [{text: 'hi'}]}},
+    ],
+    [
+      'functionCall under content.role USER regardless of author',
+      {
+        author: 'agent',
+        content: {
+          role: 'USER',
+          parts: [{function_call: {name: 't', args: {}}}],
+        },
+      },
+    ],
+  ])('rejects %s', (_label, rawEvent) => {
+    expect(() => validateAndNormalizeSessionEvents([rawEvent])).toThrow(
+      InputValidationError,
+    );
+  });
+
+  it('allows omitted role and functionResponse on user events while preserving model events', () => {
+    const events = validateAndNormalizeSessionEvents([
+      {
+        author: 'user',
+        content: {
+          parts: [{functionResponse: {name: 'toolA', response: {ok: true}}}],
+        },
+      },
+      {
+        author: 'agent',
+        content: {
+          role: 'model',
+          parts: [
+            {functionCall: {name: 'toolA', args: {}}},
+            {executableCode: {code: '1+1', language: 'PYTHON'}},
+            {codeExecutionResult: {outcome: 'OUTCOME_OK', output: '2'}},
+            {text: 'reason', thought: true, thoughtSignature: 'sig'},
+          ],
+        },
+      },
+    ]);
+
+    expect(events[0].content?.parts?.[0]?.functionResponse?.name).toBe('toolA');
+    expect(events[1].content?.parts).toHaveLength(4);
+  });
 });

@@ -7,47 +7,52 @@
 import * as adk from '@google/adk';
 import {
   type AdkRequestAuthenticator,
+  allowFileUriPrefixes,
   type App,
   BaseAgent,
+  createEvent,
   type Event,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
   InMemoryArtifactService,
   InMemoryMemoryService,
   InMemorySessionService,
   InputValidationError,
   type InvocationContext,
   type LiveRequest,
-  createEvent,
 } from '@google/adk';
 import {emptyResource} from '@opentelemetry/resources';
 import type {SpanProcessor} from '@opentelemetry/sdk-trace-base';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import {Duplex, PassThrough} from 'node:stream';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {WebSocket, WebSocketServer} from 'ws';
 
 import {
   AdkApiServer,
+  ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
   type ServerOptions,
 } from '../../src/server/adk_api_server.js';
 import {WWW_AUTHENTICATE_BEARER_HEADER} from '../../src/server/server_auth_middleware.js';
 import {
+  closeWebSocketWithTimeout,
   DeferredCloseWebSocket,
+  endSocketWithTimeout,
+  isLiveRequestObject,
   MAX_WS_CLOSE_REASON_BYTES,
   MAX_WS_INBOUND_QUEUE_MESSAGES,
   MAX_WS_OUTBOUND_BUFFER_BYTES,
   MAX_WS_PAYLOAD_BYTES,
-  WS_CLOSE_FLUSH_TIMEOUT_MS,
-  WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES,
-  closeWebSocketWithTimeout,
-  endSocketWithTimeout,
-  isLiveRequestObject,
   parseUpgradeRequestUrl,
   rawDataToBuffer,
   rejectUpgrade,
   sendWebSocketPong,
   sendWebSocketText,
   truncateUtf8Bytes,
+  WS_CLOSE_FLUSH_TIMEOUT_MS,
+  WS_INBOUND_QUEUE_HIGH_WATER_BYTES,
+  WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES,
 } from '../../src/server/websocket_utils.js';
 import {
   type AgentFileHandle,
@@ -416,6 +421,10 @@ function readServerFramesUntilClose(options: {
       buf = parsed.remainder;
     };
     drain();
+    if (options.socket.closed || options.socket.destroyed) {
+      resolve(allFrames);
+      return;
+    }
     options.socket.on('data', (chunk: Buffer) => {
       buf = Buffer.concat([buf, Buffer.from(chunk)]);
       drain();
@@ -425,6 +434,9 @@ function readServerFramesUntilClose(options: {
       resolve(allFrames);
     });
     options.socket.on('error', reject);
+    if (options.socket.isPaused()) {
+      options.socket.resume();
+    }
   });
 }
 
@@ -436,6 +448,7 @@ function waitForServerFrame(options: {
   return new Promise((resolve, reject) => {
     let buf: Buffer =
       options.head.length > 0 ? Buffer.from(options.head) : Buffer.alloc(0);
+    let settled = false;
     const cleanup = () => {
       options.socket.off('data', onData);
       options.socket.off('close', onClose);
@@ -446,6 +459,7 @@ function waitForServerFrame(options: {
       buf = parsed.remainder;
       for (const frame of parsed.frames) {
         if (options.predicate(frame)) {
+          settled = true;
           cleanup();
           resolve(frame);
           return;
@@ -458,16 +472,34 @@ function waitForServerFrame(options: {
     };
     const onClose = () => {
       cleanup();
-      reject(new Error('Socket closed before matching server frame arrived.'));
+      if (!settled) {
+        settled = true;
+        reject(
+          new Error('Socket closed before matching server frame arrived.'),
+        );
+      }
     };
     const onError = (err: Error) => {
       cleanup();
-      reject(err);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
     };
+    drain();
+    if (settled) {
+      return;
+    }
+    if (options.socket.closed || options.socket.destroyed) {
+      onClose();
+      return;
+    }
     options.socket.on('data', onData);
     options.socket.on('close', onClose);
     options.socket.on('error', onError);
-    drain();
+    if (options.socket.isPaused()) {
+      options.socket.resume();
+    }
   });
 }
 
@@ -2987,6 +3019,701 @@ describe('AdkApiServer /run_live WebSocket security', () => {
         vi.useRealTimers();
         stalledSocket.destroy();
         reqSocket.destroy();
+      }
+    });
+  });
+
+  describe('LiveRequest.content and FileUriPolicy validation', () => {
+    const wsPath =
+      '/run_live?app_name=testApp&user_id=alice&session_id=session-1';
+
+    beforeEach(() => {
+      vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, undefined);
+    });
+
+    const buildJsonFrame = (payload: unknown) =>
+      buildClientFrame({
+        opcode: 0x01,
+        payload: Buffer.from(JSON.stringify(payload), 'utf-8'),
+      });
+
+    function createGatedPolicy(
+      decision: (uri: string, ctx?: FileUriPolicyContext) => boolean = () =>
+        true,
+    ) {
+      const calls: Array<{uri: string; ctx?: FileUriPolicyContext}> = [];
+      const gates: Array<() => void> = [];
+      let notifyFirstStarted: () => void = () => {};
+      const firstStarted = new Promise<void>((resolve) => {
+        notifyFirstStarted = resolve;
+      });
+      const policy: FileUriPolicy = async (uri, ctx) => {
+        const idx = calls.length;
+        calls.push({uri, ctx});
+        if (idx === 0) {
+          notifyFirstStarted();
+        }
+        await new Promise<void>((resolve) => {
+          gates.push(resolve);
+        });
+        return decision(uri, ctx);
+      };
+      return {
+        policy,
+        calls,
+        firstStarted,
+        release(index: number) {
+          gates[index]?.();
+        },
+        releaseAll() {
+          for (const resolve of gates) {
+            resolve();
+          }
+        },
+      };
+    }
+
+    function sendPipelinedUpgrade(options: {
+      baseUrl: string;
+      path: string;
+      headFrames: Buffer;
+    }): Promise<{readonly socket: Duplex; readonly head: Buffer}> {
+      const target = new URL(options.baseUrl);
+      return new Promise((resolve, reject) => {
+        const socket = net.createConnection({
+          host: target.hostname,
+          port: Number(target.port),
+        });
+        let buf = Buffer.alloc(0);
+        let settled = false;
+        const cleanup = () => {
+          socket.off('data', onData);
+          socket.off('close', onClose);
+          socket.off('error', onError);
+        };
+        const onData = (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          const headerEnd = buf.indexOf('\r\n\r\n');
+          if (headerEnd === -1) {
+            return;
+          }
+          settled = true;
+          // Pause immediately so frames or EOF arriving before the caller attaches
+          // `readServerFramesUntilClose` / `waitForServerFrame` stay buffered.
+          socket.pause();
+          cleanup();
+          const headerText = buf.subarray(0, headerEnd).toString('utf-8');
+          if (!headerText.startsWith('HTTP/1.1 101 ')) {
+            socket.destroy();
+            reject(
+              new Error(
+                `Expected 101 Switching Protocols, got: ${headerText.split('\r\n')[0]}`,
+              ),
+            );
+            return;
+          }
+          resolve({socket, head: buf.subarray(headerEnd + 4)});
+        };
+        const onClose = () => {
+          cleanup();
+          if (!settled) {
+            reject(
+              new Error('Socket closed before HTTP 101 upgrade response.'),
+            );
+          }
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          if (!settled) {
+            reject(err);
+          }
+        };
+        socket.on('data', onData);
+        socket.on('close', onClose);
+        socket.on('error', onError);
+        socket.on('connect', () => {
+          const reqHeader = Buffer.from(
+            `GET ${options.path} HTTP/1.1\r\n` +
+              `Host: ${target.host}\r\n` +
+              'Connection: Upgrade\r\n' +
+              'Upgrade: websocket\r\n' +
+              `Sec-WebSocket-Key: ${DEFAULT_WS_KEY}\r\n` +
+              'Sec-WebSocket-Version: 13\r\n\r\n',
+            'utf-8',
+          );
+          socket.write(Buffer.concat([reqHeader, options.headFrames]));
+        });
+      });
+    }
+
+    it.each([
+      ['non-plain string content', {content: 'hello'}],
+      ['non-plain number content', {content: 123}],
+      ['non-plain array content', {content: ['part']}],
+      ['model role', {content: {role: 'model', parts: [{text: 'hi'}]}}],
+      ['empty role', {content: {role: '', parts: [{text: 'hi'}]}}],
+      ['non-string role', {content: {role: 123, parts: [{text: 'hi'}]}}],
+      [
+        'functionCall part',
+        {
+          content: {
+            role: 'user',
+            parts: [{functionCall: {name: 't', args: {}}}],
+          },
+        },
+      ],
+      [
+        'functionResponse part',
+        {
+          content: {
+            role: 'user',
+            parts: [{functionResponse: {name: 't', response: {}}}],
+          },
+        },
+      ],
+      [
+        'thought: true part',
+        {content: {role: 'user', parts: [{text: 'x', thought: true}]}},
+      ],
+      [
+        'default-deny fileData URI',
+        {
+          content: {
+            role: 'user',
+            parts: [{fileData: {fileUri: 'gs://blocked/a.png'}}],
+          },
+        },
+      ],
+    ])(
+      'closes with 1008 without enqueuing on %s',
+      async (_label, badPayload) => {
+        const {server, agent} = await startTrackedServer();
+        const upgrade = await sendUpgradeRequest({
+          baseUrl: server.url,
+          path: wsPath,
+        });
+        expect(upgrade.upgraded).toBe(true);
+        if (!upgrade.upgraded) {
+          return;
+        }
+
+        const framesPromise = readServerFramesUntilClose({
+          socket: upgrade.socket,
+          head: upgrade.head,
+        });
+        try {
+          upgrade.socket.write(buildJsonFrame(badPayload));
+          const frames = await framesPromise;
+          const closeFrame = frames.find((f) => f.opcode === 0x08);
+          expect(closeFrame?.payload.readUInt16BE(0)).toBe(1008);
+          expect(agent.receivedRequests).toEqual([]);
+        } finally {
+          upgrade.socket.destroy();
+        }
+      },
+    );
+
+    it('rejects pipelined fileData before getAgentFile for deny-all and empty allowlist while allowing omitted and null role text', async () => {
+      for (const serverOptions of [
+        undefined,
+        {fileUriPolicy: allowFileUriPrefixes([])},
+      ]) {
+        const {server, agentLoader} = await startTrackedServer({serverOptions});
+        const {socket, head} = await sendPipelinedUpgrade({
+          baseUrl: server.url,
+          path: wsPath,
+          headFrames: buildJsonFrame({
+            content: {
+              role: 'user',
+              parts: [{fileData: {fileUri: 'gs://blocked/head.pdf'}}],
+            },
+          }),
+        });
+        try {
+          const closeFrame = await waitForServerFrame({
+            socket,
+            head,
+            predicate: (f) => f.opcode === 0x08,
+          });
+          expect(closeFrame.payload.readUInt16BE(0)).toBe(1008);
+          expect(agentLoader.getAgentFileSpy).not.toHaveBeenCalled();
+        } finally {
+          socket.destroy();
+        }
+      }
+
+      const {server, agent} = await startTrackedServer();
+      const upgrade = await sendUpgradeRequest({
+        baseUrl: server.url,
+        path: wsPath,
+      });
+      expect(upgrade.upgraded).toBe(true);
+      if (!upgrade.upgraded) {
+        return;
+      }
+      try {
+        const echoPromise = waitForServerFrame({
+          socket: upgrade.socket,
+          head: upgrade.head,
+          predicate: (f) =>
+            f.opcode === 0x01 &&
+            f.payload.toString('utf-8').includes('echo:hi'),
+        });
+        upgrade.socket.write(
+          Buffer.concat([
+            buildJsonFrame({content: {parts: [{text: 'no-role'}]}}),
+            buildJsonFrame({content: {role: null, parts: [{text: 'hi'}]}}),
+          ]),
+        );
+        await echoPromise;
+        expect(agent.receivedRequests.map((r) => r.content?.role)).toEqual([
+          'user',
+          'user',
+        ]);
+      } finally {
+        upgrade.socket.destroy();
+      }
+    });
+
+    it('serializes async FileUriPolicy in FIFO order with context, without per-frame pause, and awaits pipelined head before getAgentFile', async () => {
+      const gated = createGatedPolicy();
+      const {server, agent, agentLoader} = await startTrackedServer({
+        serverOptions: {fileUriPolicy: gated.policy},
+      });
+      const serverPort = Number(new URL(server.url).port);
+      let pauseCalls = 0;
+      const origPause = net.Socket.prototype.pause;
+      vi.spyOn(net.Socket.prototype, 'pause').mockImplementation(function (
+        this: net.Socket,
+      ) {
+        if (this.localPort === serverPort) {
+          pauseCalls++;
+        }
+        return origPause.call(this);
+      });
+
+      const {socket: clientSocket, head: headAfterUpgrade} =
+        await sendPipelinedUpgrade({
+          baseUrl: server.url,
+          path: wsPath,
+          headFrames: Buffer.concat([
+            buildJsonFrame({
+              content: {
+                role: 'user',
+                parts: [
+                  {
+                    fileData: {
+                      fileUri: 'gs://allowed/first.png',
+                      mimeType: 'image/png',
+                    },
+                  },
+                ],
+              },
+            }),
+            buildJsonFrame({
+              content: {role: 'user', parts: [{text: 'second'}]},
+            }),
+          ]),
+        });
+
+      try {
+        await gated.firstStarted;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(agentLoader.getAgentFileSpy).not.toHaveBeenCalled();
+        expect(pauseCalls).toBe(0);
+
+        const secondEcho = waitForServerFrame({
+          socket: clientSocket,
+          head: headAfterUpgrade,
+          predicate: (f) =>
+            f.opcode === 0x01 &&
+            f.payload.toString('utf-8').includes('echo:second'),
+        });
+        gated.releaseAll();
+        await secondEcho;
+
+        expect(agentLoader.getAgentFileSpy).toHaveBeenCalledTimes(1);
+        expect(pauseCalls).toBe(0);
+        expect(gated.calls).toEqual([
+          {
+            uri: 'gs://allowed/first.png',
+            ctx: {
+              source: 'websocket',
+              appName: 'testApp',
+              userId: 'alice',
+              sessionId: 'session-1',
+              mimeType: 'image/png',
+            },
+          },
+        ]);
+        expect(
+          agent.receivedRequests.map((r) => r.content?.parts?.[0]),
+        ).toEqual([
+          {
+            fileData: {
+              fileUri: 'gs://allowed/first.png',
+              mimeType: 'image/png',
+            },
+          },
+          {text: 'second'},
+        ]);
+      } finally {
+        gated.releaseAll();
+        clientSocket.destroy();
+      }
+    });
+
+    it('awaits validation of a frame that arrives during the startup drain before getAgentFile', async () => {
+      const gated = createGatedPolicy();
+      const {server, agent, agentLoader} = await startTrackedServer({
+        serverOptions: {fileUriPolicy: gated.policy},
+      });
+      const buildFileFrame = (fileUri: string) =>
+        buildJsonFrame({
+          content: {role: 'user', parts: [{fileData: {fileUri}}]},
+        });
+      const {socket, head} = await sendPipelinedUpgrade({
+        baseUrl: server.url,
+        path: wsPath,
+        headFrames: buildFileFrame('gs://allowed/first.png'),
+      });
+
+      try {
+        await gated.firstStarted;
+        // The Pong shows that the server read the second frame while the
+        // first validation was still pending.
+        const pong = waitForServerFrame({
+          socket,
+          head,
+          predicate: (f) => f.opcode === 0x0a,
+        });
+        socket.write(
+          Buffer.concat([
+            buildFileFrame('gs://allowed/second.png'),
+            buildClientFrame({opcode: 0x09, payload: Buffer.alloc(0)}),
+          ]),
+        );
+        await pong;
+
+        gated.release(0);
+        await vi.waitFor(() => expect(gated.calls).toHaveLength(2));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(agentLoader.getAgentFileSpy).not.toHaveBeenCalled();
+
+        gated.release(1);
+        await vi.waitFor(() => expect(agent.receivedRequests).toHaveLength(2));
+        expect(agentLoader.getAgentFileSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        gated.releaseAll();
+        socket.destroy();
+      }
+    });
+
+    it.each([
+      ['returns false', () => false],
+      [
+        'throws Error',
+        () => {
+          throw new Error('policy boom');
+        },
+      ],
+    ])(
+      'closes with 1008 without enqueuing rejected or queued frames when async policy %s',
+      async (_label, decision) => {
+        const gated = createGatedPolicy(decision);
+        const {server, agent} = await startTrackedServer({
+          serverOptions: {fileUriPolicy: gated.policy},
+        });
+        const upgrade = await sendUpgradeRequest({
+          baseUrl: server.url,
+          path: wsPath,
+        });
+        expect(upgrade.upgraded).toBe(true);
+        if (!upgrade.upgraded) {
+          return;
+        }
+        const framesPromise = readServerFramesUntilClose({
+          socket: upgrade.socket,
+          head: upgrade.head,
+        });
+        try {
+          upgrade.socket.write(
+            Buffer.concat([
+              buildJsonFrame({
+                content: {
+                  role: 'user',
+                  parts: [{fileData: {fileUri: 'gs://check/a.png'}}],
+                },
+              }),
+              buildJsonFrame({
+                content: {role: 'user', parts: [{text: 'behind'}]},
+              }),
+            ]),
+          );
+          await gated.firstStarted;
+          gated.releaseAll();
+          const frames = await framesPromise;
+          expect(
+            frames.find((f) => f.opcode === 0x08)?.payload.readUInt16BE(0),
+          ).toBe(1008);
+          expect(agent.receivedRequests).toEqual([]);
+        } finally {
+          gated.releaseAll();
+          upgrade.socket.destroy();
+        }
+      },
+    );
+
+    it('enforces one combined pending+queued 1009 message/byte limit and skips enqueue on peer close during await', async () => {
+      const gatedMsg = createGatedPolicy();
+      const {server: msgServer, agent: msgAgent} = await startTrackedServer({
+        serverOptions: {fileUriPolicy: gatedMsg.policy},
+      });
+      const upMsg = await sendUpgradeRequest({
+        baseUrl: msgServer.url,
+        path: wsPath,
+      });
+      expect(upMsg.upgraded).toBe(true);
+      if (!upMsg.upgraded) {
+        return;
+      }
+      const msgFrames = readServerFramesUntilClose({
+        socket: upMsg.socket,
+        head: upMsg.head,
+      });
+      try {
+        const pendingUriFrame = buildJsonFrame({
+          content: {role: 'user', parts: [{fileData: {fileUri: 'gs://ok/1'}}]},
+        });
+        const followUp = buildJsonFrame({
+          content: {role: 'user', parts: [{text: 'x'}]},
+        });
+        const flood: Buffer[] = [pendingUriFrame];
+        for (let i = 0; i < MAX_WS_INBOUND_QUEUE_MESSAGES; i++) {
+          flood.push(followUp);
+        }
+        upMsg.socket.write(Buffer.concat(flood));
+        const frames = await msgFrames;
+        expect(
+          frames.find((f) => f.opcode === 0x08)?.payload.readUInt16BE(0),
+        ).toBe(1009);
+        expect(msgAgent.receivedRequests).toEqual([]);
+      } finally {
+        gatedMsg.releaseAll();
+        upMsg.socket.destroy();
+      }
+
+      const gatedBytes = createGatedPolicy();
+      const {server: byteServer} = await startTrackedServer({
+        serverOptions: {fileUriPolicy: gatedBytes.policy},
+      });
+      const upBytes = await sendUpgradeRequest({
+        baseUrl: byteServer.url,
+        path: wsPath,
+      });
+      expect(upBytes.upgraded).toBe(true);
+      if (!upBytes.upgraded) {
+        return;
+      }
+      const byteFrames = readServerFramesUntilClose({
+        socket: upBytes.socket,
+        head: upBytes.head,
+      });
+      try {
+        const belowHighWaterPad = 'a'.repeat(3 * 1024 * 1024);
+        const overflowPad = 'b'.repeat(14 * 1024 * 1024);
+        upBytes.socket.write(
+          buildJsonFrame({
+            content: {
+              role: 'user',
+              parts: [
+                {fileData: {fileUri: 'gs://ok/b'}},
+                {text: belowHighWaterPad},
+              ],
+            },
+          }),
+        );
+        upBytes.socket.write(
+          buildJsonFrame({
+            content: {role: 'user', parts: [{text: overflowPad}]},
+          }),
+        );
+        const frames = await byteFrames;
+        expect(
+          frames.find((f) => f.opcode === 0x08)?.payload.readUInt16BE(0),
+        ).toBe(1009);
+      } finally {
+        gatedBytes.releaseAll();
+        upBytes.socket.destroy();
+      }
+
+      const gatedClose = createGatedPolicy();
+      const {server: closeServer, agent: closeAgent} = await startTrackedServer(
+        {
+          serverOptions: {fileUriPolicy: gatedClose.policy},
+        },
+      );
+      const upClose = await sendUpgradeRequest({
+        baseUrl: closeServer.url,
+        path: wsPath,
+      });
+      expect(upClose.upgraded).toBe(true);
+      if (!upClose.upgraded) {
+        return;
+      }
+      const closeFrames = readServerFramesUntilClose({
+        socket: upClose.socket,
+        head: upClose.head,
+      });
+      try {
+        upClose.socket.write(
+          buildJsonFrame({
+            content: {
+              role: 'user',
+              parts: [{fileData: {fileUri: 'gs://ok/c'}}],
+            },
+          }),
+        );
+        await gatedClose.firstStarted;
+        upClose.socket.write(
+          buildClientFrame({
+            opcode: 0x08,
+            payload: Buffer.from([0x03, 0xe8]),
+          }),
+        );
+        const frames = await closeFrames;
+        expect(
+          frames.find((f) => f.opcode === 0x08)?.payload.readUInt16BE(0),
+        ).toBe(1000);
+        gatedClose.releaseAll();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(closeAgent.receivedRequests).toEqual([]);
+      } finally {
+        gatedClose.releaseAll();
+        upClose.socket.destroy();
+      }
+    });
+
+    it('pauses and resumes at high-water and low-water marks while async policy is pending', async () => {
+      const gated = createGatedPolicy();
+      const {server, agent} = await startTrackedServer({
+        serverOptions: {fileUriPolicy: gated.policy},
+      });
+      const upgrade = await sendUpgradeRequest({
+        baseUrl: server.url,
+        path: wsPath,
+      });
+      expect(upgrade.upgraded).toBe(true);
+      if (!upgrade.upgraded) {
+        return;
+      }
+
+      const serverPort = Number(new URL(server.url).port);
+      let pauseCalls = 0;
+      let resumeCalls = 0;
+      let notifyPaused: () => void = () => {};
+      let notifyResumed: () => void = () => {};
+      const pausedPromise = new Promise<void>((resolve) => {
+        notifyPaused = resolve;
+      });
+      const resumedPromise = new Promise<void>((resolve) => {
+        notifyResumed = resolve;
+      });
+      const origPause = net.Socket.prototype.pause;
+      const origResume = net.Socket.prototype.resume;
+      vi.spyOn(net.Socket.prototype, 'pause').mockImplementation(function (
+        this: net.Socket,
+      ) {
+        if (this.localPort === serverPort) {
+          pauseCalls++;
+          notifyPaused();
+        }
+        return origPause.call(this);
+      });
+      vi.spyOn(net.Socket.prototype, 'resume').mockImplementation(function (
+        this: net.Socket,
+      ) {
+        if (this.localPort === serverPort) {
+          resumeCalls++;
+          notifyResumed();
+        }
+        return origResume.call(this);
+      });
+
+      try {
+        const bigText = 'b'.repeat(
+          Math.ceil(WS_INBOUND_QUEUE_HIGH_WATER_BYTES / 2) + 1024,
+        );
+        const tailText = `tail-${bigText}`;
+        upgrade.socket.write(
+          Buffer.concat([
+            buildJsonFrame({
+              content: {
+                role: 'user',
+                parts: [{fileData: {fileUri: 'gs://ok/hw'}}],
+              },
+            }),
+            buildJsonFrame({content: {role: 'user', parts: [{text: bigText}]}}),
+            buildJsonFrame({
+              content: {role: 'user', parts: [{text: tailText}]},
+            }),
+          ]),
+        );
+        await Promise.all([gated.firstStarted, pausedPromise]);
+        expect(pauseCalls).toBe(1);
+        expect(resumeCalls).toBe(0);
+
+        const lastEcho = waitForServerFrame({
+          socket: upgrade.socket,
+          head: upgrade.head,
+          predicate: (f) =>
+            f.opcode === 0x01 &&
+            f.payload.toString('utf-8').includes(`echo:${tailText}`),
+        });
+        gated.releaseAll();
+        await Promise.all([resumedPromise, lastEcho]);
+        expect(resumeCalls).toBe(1);
+        expect(agent.receivedRequests).toHaveLength(3);
+      } finally {
+        gated.releaseAll();
+        upgrade.socket.destroy();
+      }
+    });
+
+    it('completes pipelined peer Close handshake promptly while an async policy is pending', async () => {
+      const gated = createGatedPolicy();
+      const {server, agentLoader} = await startTrackedServer({
+        serverOptions: {fileUriPolicy: gated.policy},
+      });
+      const headFrames = Buffer.concat([
+        buildJsonFrame({
+          content: {
+            role: 'user',
+            parts: [{fileData: {fileUri: 'gs://ok/hang'}}],
+          },
+        }),
+        buildClientFrame({opcode: 0x08, payload: Buffer.from([0x03, 0xe8])}),
+      ]);
+
+      let socket: Duplex | undefined;
+      try {
+        const upgrade = await sendPipelinedUpgrade({
+          baseUrl: server.url,
+          path: wsPath,
+          headFrames,
+        });
+        socket = upgrade.socket;
+        const frames = await readServerFramesUntilClose({
+          socket,
+          head: upgrade.head,
+        });
+        expect(
+          frames.find((f) => f.opcode === 0x08)?.payload.readUInt16BE(0),
+        ).toBe(1000);
+        expect(agentLoader.getAgentFileSpy).not.toHaveBeenCalled();
+      } finally {
+        gated.releaseAll();
+        socket?.destroy();
       }
     });
   });
