@@ -11,11 +11,14 @@ import {
   AuthCredentialTypes,
   AuthScheme,
   AuthSchemeType,
+  type BaseTool,
+  BaseToolset,
   Context,
   createEvent,
   createSession,
   CredentialManager,
   type Event,
+  FeatureName,
   getFunctionResponses,
   InMemoryCredentialService,
   InputValidationError,
@@ -35,6 +38,7 @@ import {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   serviceAccountSchemeCredential,
   ToolConfirmation,
+  withTemporaryFeatureOverride,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
@@ -283,7 +287,7 @@ describe('MCPTool', () => {
       expect(tool.description).toBe('');
     });
 
-    it('builds a FunctionDeclaration with converted inputSchema and outputSchema', () => {
+    it('builds a FunctionDeclaration with converted inputSchema and outputSchema when JSON_SCHEMA_FOR_FUNC_DECL is disabled', async () => {
       const mcpTool: Tool = {
         name: 'weather-tool',
         description: 'Gets weather for a city',
@@ -304,8 +308,13 @@ describe('MCPTool', () => {
       };
 
       const tool = new MCPTool(mcpTool, sessionManager);
+      const declaration = await withTemporaryFeatureOverride(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL,
+        false,
+        () => tool._getDeclaration(),
+      );
 
-      expect(tool._getDeclaration()).toEqual({
+      expect(declaration).toEqual({
         name: 'weather-tool',
         description: 'Gets weather for a city',
         parameters: {
@@ -325,7 +334,7 @@ describe('MCPTool', () => {
       });
     });
 
-    it('leaves response undefined in FunctionDeclaration when outputSchema is omitted', () => {
+    it('leaves response undefined and defaults description to empty string when outputSchema and description are omitted with JSON_SCHEMA_FOR_FUNC_DECL disabled', async () => {
       const mcpTool: Tool = {
         name: 'simple-tool',
         inputSchema: {
@@ -335,15 +344,200 @@ describe('MCPTool', () => {
       };
 
       const tool = new MCPTool(mcpTool, sessionManager);
+      const declaration = await withTemporaryFeatureOverride(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL,
+        false,
+        () => tool._getDeclaration(),
+      );
 
-      expect(tool._getDeclaration()).toEqual({
+      expect(declaration).toEqual({
         name: 'simple-tool',
-        description: undefined,
+        description: '',
         parameters: {
           type: Type.OBJECT,
           properties: {},
         },
         response: undefined,
+      });
+    });
+
+    describe('when JSON_SCHEMA_FOR_FUNC_DECL is enabled by default', () => {
+      const baseInputSchema: Tool['inputSchema'] = {
+        type: 'object',
+        properties: {
+          city: {type: 'string', description: 'City name'},
+        },
+        required: ['city'],
+      };
+      const smallOutputSchema: NonNullable<Tool['outputSchema']> = {
+        type: 'object',
+        properties: {
+          status: {type: 'string', description: 'Operation status'},
+        },
+      };
+
+      function buildPaddedOutputSchema(
+        targetLength: number,
+        fillChar = 'x',
+      ): NonNullable<Tool['outputSchema']> {
+        const schema: NonNullable<Tool['outputSchema']> = {
+          type: 'object',
+          properties: {
+            result: {type: 'string', description: ''},
+          },
+        };
+        const padding = targetLength - JSON.stringify(schema).length;
+        return {
+          type: 'object',
+          properties: {
+            result: {type: 'string', description: fillChar.repeat(padding)},
+          },
+        };
+      }
+
+      const atBoundAsciiSchema = buildPaddedOutputSchema(16 * 1024);
+      const atBoundNonAsciiSchema = buildPaddedOutputSchema(
+        16 * 1024,
+        '\u00e9',
+      );
+      const oversizedOutputSchema = buildPaddedOutputSchema(16 * 1024 + 1);
+
+      it.each([
+        {
+          caseName: 'outputSchema and description are absent',
+          description: undefined,
+          outputSchema: undefined,
+          includeOutputSchema: undefined,
+          expectedDescription: '',
+          expectedResponseJsonSchema: undefined,
+        },
+        {
+          caseName: 'small outputSchema is provided',
+          description: 'Checks status',
+          outputSchema: smallOutputSchema,
+          includeOutputSchema: undefined,
+          expectedDescription: 'Checks status',
+          expectedResponseJsonSchema: smallOutputSchema,
+        },
+        {
+          caseName: 'outputSchema matches exact 16,384-char ASCII bound',
+          description: 'Exact bound ASCII tool',
+          outputSchema: atBoundAsciiSchema,
+          includeOutputSchema: undefined,
+          expectedDescription: 'Exact bound ASCII tool',
+          expectedResponseJsonSchema: atBoundAsciiSchema,
+        },
+        {
+          caseName: 'outputSchema matches exact 16,384-char non-ASCII bound',
+          description: 'Exact bound UTF-8 tool',
+          outputSchema: atBoundNonAsciiSchema,
+          includeOutputSchema: undefined,
+          expectedDescription: 'Exact bound UTF-8 tool',
+          expectedResponseJsonSchema: atBoundNonAsciiSchema,
+        },
+        {
+          caseName: 'includeOutputSchema is true for an oversized outputSchema',
+          description: 'Force include tool',
+          outputSchema: oversizedOutputSchema,
+          includeOutputSchema: true,
+          expectedDescription: 'Force include tool',
+          expectedResponseJsonSchema: oversizedOutputSchema,
+        },
+        {
+          caseName: 'includeOutputSchema is false for a small outputSchema',
+          description: 'Force omit tool',
+          outputSchema: smallOutputSchema,
+          includeOutputSchema: false,
+          expectedDescription: 'Force omit tool',
+          expectedResponseJsonSchema: undefined,
+        },
+      ])(
+        'emits JSON Schema declarations when $caseName',
+        ({
+          description,
+          outputSchema,
+          includeOutputSchema,
+          expectedDescription,
+          expectedResponseJsonSchema,
+        }) => {
+          const tool = new McpTool({
+            mcpTool: {
+              name: 'json-schema-tool',
+              description,
+              inputSchema: baseInputSchema,
+              outputSchema,
+            },
+            mcpSessionManager: sessionManager,
+            includeOutputSchema,
+          });
+
+          const declaration = tool._getDeclaration();
+
+          expect(declaration.name).toBe('json-schema-tool');
+          expect(declaration.description).toBe(expectedDescription);
+          expect(declaration.parameters).toBeUndefined();
+          expect(declaration.response).toBeUndefined();
+          expect(declaration.parametersJsonSchema).toEqual(baseInputSchema);
+          expect(declaration.responseJsonSchema).toEqual(
+            expectedResponseJsonSchema,
+          );
+          if (expectedResponseJsonSchema === undefined) {
+            expect('responseJsonSchema' in declaration).toBe(false);
+          }
+        },
+      );
+
+      it('drops oversized outputSchema by default, warns once per server tool name, and shares warning across prefixed proxies', async () => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+        try {
+          const mcpTool: Tool = {
+            name: 'getOversizedDashboard',
+            description: 'Returns a large dashboard payload',
+            inputSchema: baseInputSchema,
+            outputSchema: oversizedOutputSchema,
+          };
+          const firstTool = new McpTool(mcpTool, sessionManager);
+          const secondTool = new McpTool(mcpTool, sessionManager);
+
+          const firstDecl = firstTool._getDeclaration();
+          const secondDecl = secondTool._getDeclaration();
+
+          class SingleToolToolset extends BaseToolset {
+            override async getTools(): Promise<BaseTool[]> {
+              return [new McpTool(mcpTool, sessionManager)];
+            }
+          }
+          const [prefixedTool] = await new SingleToolToolset({
+            toolNamePrefix: 'kb',
+          }).getToolsWithPrefix();
+          const prefixedDecl = prefixedTool._getDeclaration();
+
+          expect(firstDecl.responseJsonSchema).toBeUndefined();
+          expect('responseJsonSchema' in firstDecl).toBe(false);
+          expect(secondDecl.responseJsonSchema).toBeUndefined();
+          expect(prefixedDecl?.name).toBe('kb_getOversizedDashboard');
+          expect(prefixedDecl?.responseJsonSchema).toBeUndefined();
+
+          expect(warnSpy).toHaveBeenCalledTimes(1);
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringContaining(
+              "Dropping outputSchema for MCP tool 'getOversizedDashboard'",
+            ),
+          );
+          const dropDebugCalls = debugSpy.mock.calls.filter(
+            ([msg]) =>
+              typeof msg === 'string' &&
+              msg.startsWith('Dropping outputSchema'),
+          );
+          expect(dropDebugCalls).toHaveLength(2);
+          expect(dropDebugCalls[1]?.[0]).toContain(
+            "Dropping outputSchema for MCP tool 'kb_getOversizedDashboard'",
+          );
+        } finally {
+          warnSpy.mockRestore();
+          debugSpy.mockRestore();
+        }
       });
     });
   });

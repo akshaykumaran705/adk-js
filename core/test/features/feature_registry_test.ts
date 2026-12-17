@@ -330,5 +330,40 @@ describe('FeatureRegistry', () => {
         expect(getFeatureConfig(name)).toBeDefined();
       }
     });
+
+    it('registers JSON_SCHEMA_FOR_FUNC_DECL as STABLE, enabled by default, and respects env and temporary overrides', async () => {
+      delete process.env['ADK_ENABLE_JSON_SCHEMA_FOR_FUNC_DECL'];
+      delete process.env['ADK_DISABLE_JSON_SCHEMA_FOR_FUNC_DECL'];
+      const config = getFeatureConfig(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL);
+      expect(config).toEqual({
+        stage: FeatureStage.STABLE,
+        defaultOn: true,
+      });
+      expect(isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL)).toBe(
+        true,
+      );
+
+      process.env['ADK_DISABLE_JSON_SCHEMA_FOR_FUNC_DECL'] = 'true';
+      try {
+        expect(isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL)).toBe(
+          false,
+        );
+      } finally {
+        delete process.env['ADK_DISABLE_JSON_SCHEMA_FOR_FUNC_DECL'];
+      }
+
+      await withTemporaryFeatureOverride(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL,
+        false,
+        () => {
+          expect(isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL)).toBe(
+            false,
+          );
+        },
+      );
+      expect(isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL)).toBe(
+        true,
+      );
+    });
   });
 });

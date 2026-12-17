@@ -100,8 +100,9 @@ sessions managed by `MCPSessionManager`.
 or caller invokes `mcpToolset.getTools(context)`, `MCPSessionManager` lazily
 imports `@modelcontextprotocol/sdk`, awaits `headerProvider(context)` when both
 `headerProvider` and `context` are provided, opens a client connection using the
-configured transport with those headers, calls `listTools()`, and closes the
-discovery session in a `finally` block.
+configured transport with those headers (closing the client if connection setup
+fails), calls `listTools()`, and closes the discovery session in a `finally`
+block.
 
 **2. Each remote definition becomes an `McpTool`.** `McpToolset` wraps each
 entry from `listTools()` in an `McpTool` and exposes the wrapped `Tool`
@@ -114,10 +115,22 @@ constructed with the older `prefix` option, `getTools()` passes a shallow clone
 renamed to `${prefix}_${tool.name}` before applying `toolFilter`. In both cases,
 `McpTool` retains the unprefixed `originalName` for the wire call.
 
-**3. Declarations are translated to Gemini schemas.** When the agent builds its
-`LlmRequest`, each `McpTool` converts `inputSchema` and `outputSchema` into
-`@google/genai` `Schema` objects through `toGeminiSchema`. JSON Schema type
-strings become Gemini `Type` enum values, nullable unions such as
+**3. Declarations are forwarded as JSON Schema (or translated to Gemini schemas).**
+When the agent builds its `LlmRequest`, `FeatureName.JSON_SCHEMA_FOR_FUNC_DECL`
+is `STABLE` and enabled by default: `McpTool._getDeclaration()` sets
+`parametersJsonSchema` directly from `inputSchema` and `responseJsonSchema` from
+non-empty `outputSchema` (omitting empty `{}` schemas). When
+`includeOutputSchema` is unset (`undefined`), `outputSchema` values whose
+compact JSON serialization exceeds 16,384 characters are dropped from
+`responseJsonSchema` (logging a warning once per server tool name and debug
+messages afterwards); pass `includeOutputSchema: true` to always include
+non-empty output schemas or `false` to omit them. When
+`FeatureName.JSON_SCHEMA_FOR_FUNC_DECL` is disabled (via
+`overrideFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, false)` or
+`ADK_DISABLE_JSON_SCHEMA_FOR_FUNC_DECL=1`), `McpTool._getDeclaration()` falls
+back to converting `inputSchema` and `outputSchema` into `@google/genai`
+`Schema` objects (`parameters` and `response`) through `toGeminiSchema`: JSON
+Schema type strings become Gemini `Type` enum values, nullable unions such as
 `['string', 'null']` or `anyOf` branches containing `{type: 'null'}` become
 `nullable: true`, and supported `format` values (`'int32'` and `'int64'` on
 `integer` or `number`, `'date-time'` and `'enum'` on `string`) are preserved
@@ -143,24 +156,25 @@ manager.
 ### McpToolset
 
 `McpToolset` takes an `McpToolsetOptions` object,
-`new McpToolset({connectionParams, toolFilter, toolNamePrefix, prefix, authConfig, headerProvider, requireConfirmation})`,
+`new McpToolset({connectionParams, toolFilter, toolNamePrefix, prefix, authConfig, headerProvider, requireConfirmation, includeOutputSchema})`,
 or the positional arguments `new McpToolset(connectionParams, toolFilter, prefix)`.
-Only the options object accepts `toolNamePrefix`, `headerProvider`, `requireConfirmation`, and the authentication options.
+Only the options object accepts `toolNamePrefix`, `headerProvider`, `requireConfirmation`, `includeOutputSchema`, and the authentication options.
 The legacy names `MCPToolset`, `MCPToolsetOptions`, `MCPTool`, and
 `MCPToolOptions` remain exported as `@deprecated` aliases to the same symbols.
 
-| Option             | Type                        | Default     | Description                                                                                                         |
-| :----------------- | :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------------ |
-| `connectionParams` | `MCPConnectionParams`       | required    | Transport parameters for `StdioConnectionParams`, `StreamableHTTPConnectionParams`, or `SseConnectionParams`.       |
-| `toolFilter`       | `ToolPredicate \| string[]` | `[]`        | Selects which discovered tools `getTools()` returns.                                                                |
-| `toolNamePrefix`   | `string`                    | `undefined` | Prepends `${toolNamePrefix}_` via `BaseToolset.getToolsWithPrefix()` without changing `getTools()` or `toolFilter`. |
-| `prefix`           | `string`                    | `undefined` | Prepends `${prefix}_` inside `getTools()` before `toolFilter` runs.                                                 |
-| `authConfig`       | `AuthConfig`                | `undefined` | Experimental. Authentication configuration given to every discovered `McpTool`; applies to tool calls only.         |
-| `authScheme`       | `AuthScheme`                | `undefined` | Experimental. Alternative to `authConfig`: the auth scheme for every discovered `McpTool`.                          |
-| `authCredential`      | `AuthCredential`            | `undefined` | The raw credential for `authScheme`. Requires `authScheme`.                                                         |
-| `credentialKey`       | `string`                    | derived     | The credential service key for `authScheme`. Defaults to a key derived from `authScheme` and `authCredential`.      |
-| `headerProvider`      | `McpHeaderProvider`         | `undefined` | Sync or async callback receiving `ReadonlyContext` to supply dynamic per-request HTTP headers.                      |
-| `requireConfirmation` | `McpRequireConfirmation`    | `false`     | Boolean or sync/async `(args, toolContext?) => boolean` gate requiring human approval before running each tool.     |
+| Option                | Type                        | Default     | Description                                                                                                                                                         |
+| :-------------------- | :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `connectionParams`    | `MCPConnectionParams`       | required    | Transport parameters for `StdioConnectionParams`, `StreamableHTTPConnectionParams`, or `SseConnectionParams`.                                                       |
+| `toolFilter`          | `ToolPredicate \| string[]` | `[]`        | Selects which discovered tools `getTools()` returns.                                                                                                                |
+| `toolNamePrefix`      | `string`                    | `undefined` | Prepends `${toolNamePrefix}_` via `BaseToolset.getToolsWithPrefix()` without changing `getTools()` or `toolFilter`.                                                 |
+| `prefix`              | `string`                    | `undefined` | Prepends `${prefix}_` inside `getTools()` before `toolFilter` runs.                                                                                                 |
+| `authConfig`          | `AuthConfig`                | `undefined` | Experimental. Authentication configuration given to every discovered `McpTool`; applies to tool calls only.                                                         |
+| `authScheme`          | `AuthScheme`                | `undefined` | Experimental. Alternative to `authConfig`: the auth scheme for every discovered `McpTool`.                                                                          |
+| `authCredential`      | `AuthCredential`            | `undefined` | The raw credential for `authScheme`. Requires `authScheme`.                                                                                                         |
+| `credentialKey`       | `string`                    | derived     | The credential service key for `authScheme`. Defaults to a key derived from `authScheme` and `authCredential`.                                                      |
+| `headerProvider`      | `McpHeaderProvider`         | `undefined` | Sync or async callback receiving `ReadonlyContext` to supply dynamic per-request HTTP headers.                                                                      |
+| `requireConfirmation` | `McpRequireConfirmation`    | `false`     | Boolean or sync/async `(args, toolContext?) => boolean` gate requiring human approval before running each tool.                                                     |
+| `includeOutputSchema` | `boolean`                   | `undefined` | Controls sending `outputSchema` as `responseJsonSchema` (`true`: always send non-empty; `false`: never send; `undefined`: drop above 16,384 serialized characters). |
 
 `toolFilter` accepts either a list of tool names or a `(tool, readonlyContext?) => boolean`
 predicate. An empty array disables filtering and returns every tool.
@@ -198,15 +212,15 @@ without wrapper translation. `MCPSessionManager.getRequestOptions()` converts
 Use `StreamableHTTPConnectionParams` for MCP servers that implement the
 Streamable HTTP transport.
 
-| Option             | Type                                   | Default     | Description                                                                                                            |
-| :----------------- | :------------------------------------- | :---------- | :--------------------------------------------------------------------------------------------------------------------- |
-| `type`             | `'StreamableHTTPConnectionParams'`     | required    | Selects `StreamableHTTPClientTransport`.                                                                               |
-| `url`              | `string`                               | required    | Endpoint URL of the Streamable HTTP MCP server.                                                                        |
-| `transportOptions` | `StreamableHTTPClientTransportOptions` | `undefined` | Options forwarded to `StreamableHTTPClientTransport`, including `requestInit`, `reconnectionOptions`, and `sessionId`. |
-| `header`           | `Record<string, unknown>`              | `undefined` | Deprecated fallback headers used only when `transportOptions.requestInit` is `undefined`.                              |
-| `timeout`          | `number`                               | `undefined` | Optional connection timeout value carried on the parameter object.                                                     |
-| `sseReadTimeout`   | `number`                               | `undefined` | Optional stream read timeout value carried on the parameter object.                                                    |
-| `terminateOnClose` | `boolean`                              | `undefined` | Optional termination flag carried on the parameter object.                                                             |
+| Option             | Type                                   | Default     | Description                                                                                                                                               |
+| :----------------- | :------------------------------------- | :---------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`             | `'StreamableHTTPConnectionParams'`     | required    | Selects `StreamableHTTPClientTransport`.                                                                                                                  |
+| `url`              | `string`                               | required    | Endpoint URL of the Streamable HTTP MCP server.                                                                                                           |
+| `transportOptions` | `StreamableHTTPClientTransportOptions` | `undefined` | Options forwarded to `StreamableHTTPClientTransport`, including `requestInit`, `reconnectionOptions`, and `sessionId`.                                    |
+| `header`           | `Record<string, unknown>`              | `undefined` | Deprecated fallback headers used only when `transportOptions.requestInit` is `undefined`.                                                                 |
+| `timeout`          | `number`                               | `undefined` | Connection timeout in seconds applied to `client.connect()` when initializing the Streamable HTTP session. When unset, the MCP SDK default applies. |
+| `sseReadTimeout`   | `number`                               | `undefined` | Optional stream read timeout value carried on the parameter object.                                                                                       |
+| `terminateOnClose` | `boolean`                              | `undefined` | Optional termination flag carried on the parameter object.                                                                                                |
 
 `MCPSessionManager` merges the ADK tracking headers, `x-goog-api-client` and
 `user-agent`, into `transportOptions.requestInit.headers` on a fresh copy so the
@@ -219,15 +233,15 @@ caller's `transportOptions` object is never mutated. Prefer
 Use `SseConnectionParams`, also exported under the alias `SseServerParams`, for
 MCP servers that implement the HTTP+SSE transport.
 
-| Option             | Type                        | Default     | Description                                                                                                         |
-| :----------------- | :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------------ |
-| `type`             | `'SseConnectionParams'`     | required    | Selects `SSEClientTransport`.                                                                                       |
-| `url`              | `string`                    | required    | SSE endpoint URL of the MCP server.                                                                                 |
-| `headers`          | `Record<string, unknown>`   | `undefined` | HTTP headers merged into `requestInit.headers` when `transportOptions.requestInit` is `undefined`.                  |
-| `header`           | `Record<string, unknown>`   | `undefined` | Deprecated alias for `headers`; takes precedence over `headers` when `transportOptions.requestInit` is `undefined`. |
-| `transportOptions` | `SSEClientTransportOptions` | `undefined` | Options forwarded to `SSEClientTransport`, including `eventSourceInit` and `requestInit`.                           |
-| `timeout`          | `number`                    | `undefined` | Optional connection timeout value carried on the parameter object.                                                  |
-| `sseReadTimeout`   | `number`                    | `undefined` | Optional SSE read timeout value carried on the parameter object.                                                    |
+| Option             | Type                        | Default     | Description                                                                                                                                               |
+| :----------------- | :-------------------------- | :---------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`             | `'SseConnectionParams'`     | required    | Selects `SSEClientTransport`.                                                                                                                             |
+| `url`              | `string`                    | required    | SSE endpoint URL of the MCP server.                                                                                                                       |
+| `headers`          | `Record<string, unknown>`   | `undefined` | HTTP headers merged into `requestInit.headers` when `transportOptions.requestInit` is `undefined`.                                                        |
+| `header`           | `Record<string, unknown>`   | `undefined` | Deprecated alias for `headers`; takes precedence over `headers` when `transportOptions.requestInit` is `undefined`.                                       |
+| `transportOptions` | `SSEClientTransportOptions` | `undefined` | Options forwarded to `SSEClientTransport`, including `eventSourceInit` and `requestInit`.                                                                 |
+| `timeout`          | `number`                    | `undefined` | Connection timeout in seconds applied to `client.connect()` when initializing the SSE session. When unset, the MCP SDK default applies. |
+| `sseReadTimeout`   | `number`                    | `undefined` | Optional SSE read timeout value carried on the parameter object.                                                                                          |
 
 As with Streamable HTTP, `MCPSessionManager` merges the ADK tracking headers
 into `requestInit.headers` without mutating the input object. When
@@ -382,9 +396,9 @@ header is never sent twice in different casings, and the authentication header
 wins. The ADK tracking headers are still merged in.
 
 `McpTool` also takes an `McpToolOptions` object,
-`new McpTool({mcpTool, mcpSessionManager, originalName, authConfig, headerProvider, requireConfirmation})`, when you
+`new McpTool({mcpTool, mcpSessionManager, originalName, authConfig, headerProvider, requireConfirmation, includeOutputSchema})`, when you
 build tools yourself. It accepts the same `authScheme`, `authCredential`,
-`credentialKey`, `headerProvider`, and `requireConfirmation` options as `McpToolset`, and exposes `tool.rawMcpTool` to read
+`credentialKey`, `headerProvider`, `requireConfirmation`, and `includeOutputSchema` options as `McpToolset`, and exposes `tool.rawMcpTool` to read
 back the MCP `Tool` definition it was constructed with.
 
 ### Providing dynamic per-request headers
@@ -434,8 +448,9 @@ When confirmation is required and `toolContext.toolConfirmation` is absent, `Mcp
 
 When you already have an ADK `BaseTool`, such as a `FunctionTool`, and want to
 serve it from an MCP server built with `@modelcontextprotocol/sdk/server`,
-extract the tool's `FunctionDeclaration` via `tool._getDeclaration()` and
-convert `declaration.parameters` into a JSON Schema object with
+extract the tool's `FunctionDeclaration` via `tool._getDeclaration()`. Use
+`declaration.parametersJsonSchema` when present, or convert
+`declaration.parameters` into a JSON Schema object with
 `genaiSchemaToJsonSchema`.
 
 ```ts
@@ -455,9 +470,11 @@ const declaration = lookupTicket._getDeclaration();
 const mcpToolDefinition = {
   name: lookupTicket.name,
   description: lookupTicket.description,
-  inputSchema: declaration?.parameters
-    ? genaiSchemaToJsonSchema(declaration.parameters)
-    : {},
+  inputSchema:
+    declaration?.parametersJsonSchema ??
+    (declaration?.parameters
+      ? genaiSchemaToJsonSchema(declaration.parameters)
+      : {}),
 };
 ```
 
@@ -516,16 +533,19 @@ ignore HTTP headers. API keys are supported only in a header.
 a context argument, the predicate receives `undefined` for its second parameter.
 
 **Timeout fields on connection parameters.**
-`StdioConnectionParams.timeout` is in seconds. When it is set,
-`MCPSessionManager.getRequestOptions()` applies it to the stdio `connect`,
-`listTools`, `listResources`, `readResource`, and `callTool` requests. When it
-is unset, the MCP SDK default request timeout applies. The `timeout`,
-`sseReadTimeout`, and `terminateOnClose` fields on
-`StreamableHTTPConnectionParams` and `SseConnectionParams` are accepted on the
-parameter interfaces for configuration compatibility. They are not forwarded to
-the HTTP and SSE transports. Configure
-HTTP/SSE transport-level options through `transportOptions` when the MCP SDK
-transport requires them.
+`timeout` is in seconds on all three connection parameter types. For
+`StdioConnectionParams`, `MCPSessionManager` applies `timeout` (converted to
+milliseconds) both during `client.connect()` and via
+`MCPSessionManager.getRequestOptions()` on `listTools`, `listResources`,
+`readResource`, and `callTool` requests. For `StreamableHTTPConnectionParams`
+and `SseConnectionParams`, `MCPSessionManager` applies `timeout` only to
+`client.connect()` (session initialization), leaving subsequent per-request
+operations on the MCP SDK default request timeout. When `timeout` is unset, the
+MCP SDK default applies everywhere. The `sseReadTimeout` and `terminateOnClose`
+fields on `StreamableHTTPConnectionParams` and `SseConnectionParams` are
+accepted on the parameter interfaces for configuration compatibility and are not
+forwarded to the HTTP and SSE transports; configure transport-level options
+through `transportOptions` when needed.
 
 ## Related samples
 

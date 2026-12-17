@@ -7,6 +7,7 @@
 import {
   BaseAgent,
   BaseAgentConfig,
+  type BaseTool,
   type ContextCacheConfig,
   createContextCacheConfig,
   createEvent,
@@ -15,6 +16,7 @@ import {
   createRunConfig,
   createSession,
   Event,
+  FunctionTool,
   InMemoryCredentialService,
   InvocationContext,
   isLlmCallsLimitExceededError,
@@ -455,6 +457,89 @@ describe('InvocationContext contextCacheConfig', () => {
       // Consumes event emitted by CacheConfigInspectingAgent.
     }
     expect(childCapturedConfig).toBe(expected);
+  });
+});
+
+describe('InvocationContext canonicalToolsCache', () => {
+  it('defaults canonicalToolsCache to undefined, preserves it across clone unless overridden, and clears it in child agent contexts', async () => {
+    const cachedTool = new FunctionTool({
+      name: 'cachedTool',
+      description: 'Cached helper tool',
+      execute: async () => ({ok: true}),
+    });
+    const otherTool = new FunctionTool({
+      name: 'otherTool',
+      description: 'Replacement tool',
+      execute: async () => ({ok: true}),
+    });
+
+    let childCapturedCache: BaseTool[] | undefined = [cachedTool];
+    class ToolsCacheInspectingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        childCapturedCache = ctx.canonicalToolsCache;
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'inspected'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const agent = new ToolsCacheInspectingAgent({name: 'toolsCacheAgent'});
+    const otherAgent = new ToolsCacheInspectingAgent({
+      name: 'otherToolsCacheAgent',
+    });
+    const defaultCtx = new InvocationContext({
+      invocationId: 'inv-tools-cache-default',
+      agent,
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+    });
+    expect(defaultCtx.canonicalToolsCache).toBeUndefined();
+
+    const populated = defaultCtx.clone({canonicalToolsCache: [cachedTool]});
+    expect(populated.canonicalToolsCache).toEqual([cachedTool]);
+    expect(populated.clone().canonicalToolsCache).toBe(
+      populated.canonicalToolsCache,
+    );
+    expect(populated.clone({agent}).canonicalToolsCache).toBe(
+      populated.canonicalToolsCache,
+    );
+    expect(
+      populated.clone({agent: otherAgent}).canonicalToolsCache,
+    ).toBeUndefined();
+    expect(
+      populated.clone({agent: undefined}).canonicalToolsCache,
+    ).toBeUndefined();
+    expect(
+      populated.clone({agent: otherAgent, canonicalToolsCache: [otherTool]})
+        .canonicalToolsCache,
+    ).toEqual([otherTool]);
+    expect(
+      populated.clone({agent: undefined, canonicalToolsCache: [otherTool]})
+        .canonicalToolsCache,
+    ).toEqual([otherTool]);
+    expect(
+      populated.clone({canonicalToolsCache: [otherTool]}).canonicalToolsCache,
+    ).toEqual([otherTool]);
+    expect(
+      populated.clone({canonicalToolsCache: undefined}).canonicalToolsCache,
+    ).toBeUndefined();
+
+    for await (const _ of agent.runAsync(populated)) {
+      // Consumes event emitted by ToolsCacheInspectingAgent.
+    }
+    expect(childCapturedCache).toBeUndefined();
   });
 });
 

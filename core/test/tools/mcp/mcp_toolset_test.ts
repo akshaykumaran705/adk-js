@@ -37,34 +37,37 @@ import {
 } from '../../../src/tools/mcp/mcp_toolset.js';
 import {logger} from '../../../src/utils/logger.js';
 
-vi.hoisted(() => {
+const {createDefaultClient, mockClientFactory} = vi.hoisted(() => {
   vi.resetModules();
+  const createDefaultClient = () => ({
+    connect: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+    listTools: vi.fn().mockResolvedValue({
+      tools: [
+        {name: 'test-tool', description: 'A test tool', inputSchema: {}},
+        {name: 'other-tool', description: 'Another tool', inputSchema: {}},
+      ],
+    }),
+    listResources: vi.fn().mockResolvedValue({
+      resources: [
+        {uri: 'file:///res1', name: 'res1'},
+        {uri: 'file:///res2', name: 'res2'},
+      ],
+    }),
+    readResource: vi.fn().mockResolvedValue({
+      contents: [{uri: 'file:///res1', mimeType: 'text/plain', text: 'hello'}],
+    }),
+  });
+  return {
+    createDefaultClient,
+    mockClientFactory: vi.fn(createDefaultClient),
+  };
 });
 
 vi.mock('@modelcontextprotocol/sdk/client/index.js', () => {
   return {
     Client: vi.fn().mockImplementation(function () {
-      return {
-        connect: vi.fn().mockResolvedValue(undefined),
-        close: vi.fn().mockResolvedValue(undefined),
-        listTools: vi.fn().mockResolvedValue({
-          tools: [
-            {name: 'test-tool', description: 'A test tool', inputSchema: {}},
-            {name: 'other-tool', description: 'Another tool', inputSchema: {}},
-          ],
-        }),
-        listResources: vi.fn().mockResolvedValue({
-          resources: [
-            {uri: 'file:///res1', name: 'res1'},
-            {uri: 'file:///res2', name: 'res2'},
-          ],
-        }),
-        readResource: vi.fn().mockResolvedValue({
-          contents: [
-            {uri: 'file:///res1', mimeType: 'text/plain', text: 'hello'},
-          ],
-        }),
-      };
+      return mockClientFactory();
     }),
   };
 });
@@ -103,6 +106,10 @@ const stdioParams = {
 } as unknown as MCPConnectionParams;
 
 describe('MCPToolset', () => {
+  afterEach(() => {
+    mockClientFactory.mockReset().mockImplementation(createDefaultClient);
+  });
+
   it('discovers tools without prefix', async () => {
     const toolset = new MCPToolset(stdioParams);
     const tools = await toolset.getTools();
@@ -1099,6 +1106,56 @@ describe('MCPToolset', () => {
       expect(
         pauseContext.actions.requestedToolConfirmations['fc-prefixed-1']?.hint,
       ).toContain('ops_test-tool()');
+    });
+  });
+
+  describe('includeOutputSchema and empty outputSchema handling', () => {
+    it('forwards includeOutputSchema to discovered tools and omits empty {} outputSchema from responseJsonSchema', async () => {
+      const schemaTool = {
+        name: 'schema-tool',
+        description: 'Tool with output schema',
+        inputSchema: {type: 'object', properties: {id: {type: 'string'}}},
+        outputSchema: {
+          type: 'object',
+          properties: {status: {type: 'string'}},
+        },
+      };
+      const emptyOutputTool = {
+        name: 'empty-output-tool',
+        description: 'Tool with empty output schema',
+        inputSchema: {type: 'object', properties: {param1: {type: 'string'}}},
+        outputSchema: {},
+      };
+      const stubListTools = () =>
+        mockClientFactory.mockReturnValueOnce({
+          connect: vi.fn().mockResolvedValue(undefined),
+          close: vi.fn().mockResolvedValue(undefined),
+          listTools: vi.fn().mockResolvedValue({
+            tools: [schemaTool, emptyOutputTool],
+          }),
+          listResources: vi.fn().mockResolvedValue({resources: []}),
+          readResource: vi.fn().mockResolvedValue({contents: []}),
+        });
+
+      stubListTools();
+      const defaultTools = await new McpToolset({
+        connectionParams: stdioParams,
+      }).getTools();
+      expect(defaultTools[0]._getDeclaration()?.responseJsonSchema).toEqual(
+        schemaTool.outputSchema,
+      );
+      const emptyDecl = defaultTools[1]._getDeclaration();
+      expect(emptyDecl?.responseJsonSchema).toBeUndefined();
+      expect(emptyDecl && 'responseJsonSchema' in emptyDecl).toBe(false);
+
+      stubListTools();
+      const omittedTools = await new McpToolset({
+        connectionParams: stdioParams,
+        includeOutputSchema: false,
+      }).getTools();
+      expect(
+        omittedTools[0]._getDeclaration()?.responseJsonSchema,
+      ).toBeUndefined();
     });
   });
 });

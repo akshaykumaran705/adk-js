@@ -21,17 +21,22 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 // imported via a relative path to spy on the exact instance the manager uses.
 import {logger} from '../../../src/utils/logger.js';
 
-vi.hoisted(() => {
+const {createDefaultClient, mockClientFactory} = vi.hoisted(() => {
   vi.resetModules();
+  const createDefaultClient = () => ({
+    connect: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+  });
+  return {
+    createDefaultClient,
+    mockClientFactory: vi.fn(createDefaultClient),
+  };
 });
 
 vi.mock('@modelcontextprotocol/sdk/client/index.js', () => {
   return {
     Client: vi.fn().mockImplementation(function () {
-      return {
-        connect: vi.fn().mockResolvedValue(undefined),
-        close: vi.fn().mockResolvedValue(undefined),
-      };
+      return mockClientFactory();
     }),
   };
 });
@@ -67,6 +72,7 @@ describe('MCPSessionManager', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+    mockClientFactory.mockReset().mockImplementation(createDefaultClient);
   });
 
   it('creates an stdio client', async () => {
@@ -149,7 +155,76 @@ describe('MCPSessionManager', () => {
     expect(sseManager.getRequestOptions(controller.signal)).toEqual({
       signal: controller.signal,
     });
+
+    const sseWithTimeout = new MCPSessionManager({
+      type: 'SseConnectionParams',
+      url: 'http://test-sse-url/sse',
+      timeout: 20,
+    });
+    expect(sseWithTimeout.getRequestOptions()).toEqual({});
+    expect(sseWithTimeout.getRequestOptions(controller.signal)).toEqual({
+      signal: controller.signal,
+    });
   });
+
+  it.each([
+    {
+      name: 'StreamableHTTPConnectionParams',
+      params: {
+        type: 'StreamableHTTPConnectionParams' as const,
+        url: 'http://test-url',
+        timeout: 25,
+      },
+      expectedTimeoutMs: 25000,
+    },
+    {
+      name: 'SseConnectionParams',
+      params: {
+        type: 'SseConnectionParams' as const,
+        url: 'http://test-sse-url/sse',
+        timeout: 18,
+      },
+      expectedTimeoutMs: 18000,
+    },
+  ])(
+    'passes $name timeout in milliseconds only to client.connect',
+    async ({params, expectedTimeoutMs}) => {
+      const manager = new MCPSessionManager(params);
+
+      const client = await manager.createSession();
+
+      expect(client.connect).toHaveBeenCalledWith(expect.anything(), {
+        timeout: expectedTimeoutMs,
+      });
+      expect(manager.getRequestOptions()).toEqual({});
+    },
+  );
+
+  it.each([
+    {
+      name: 'StreamableHTTPConnectionParams',
+      params: {
+        type: 'StreamableHTTPConnectionParams' as const,
+        url: 'http://test-url',
+      },
+    },
+    {
+      name: 'SseConnectionParams',
+      params: {
+        type: 'SseConnectionParams' as const,
+        url: 'http://test-sse-url/sse',
+      },
+    },
+  ])(
+    'passes empty connect options when $name timeout is unset',
+    async ({params}) => {
+      const manager = new MCPSessionManager(params);
+
+      const client = await manager.createSession();
+
+      expect(client.connect).toHaveBeenCalledWith(expect.anything(), {});
+    },
+  );
 
   it('creates an http client with transport options headers', async () => {
     const manager = new MCPSessionManager({
@@ -696,6 +771,60 @@ describe('MCPSessionManager', () => {
       );
 
       errorSpy.mockRestore();
+    });
+
+    it('closes the client when connect rejects during createSession', async () => {
+      const closeSpy = vi.fn().mockResolvedValue(undefined);
+      const connectError = new Error('connect failed');
+      mockClientFactory.mockReturnValueOnce({
+        connect: vi.fn().mockRejectedValue(connectError),
+        close: closeSpy,
+      });
+
+      const manager = new MCPSessionManager({
+        type: 'StreamableHTTPConnectionParams',
+        url: 'http://test-url',
+      });
+
+      await expect(manager.createSession()).rejects.toThrow(
+        'Failed to create MCP session: connect failed',
+      );
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([]);
+    });
+
+    it('logs a warning and preserves the connect error when cleanup close rejects', async () => {
+      const connectError = new Error('connect boom');
+      const closeError = new Error('close boom');
+      const closeSpy = vi.fn().mockRejectedValue(closeError);
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      mockClientFactory.mockReturnValueOnce({
+        connect: vi.fn().mockRejectedValue(connectError),
+        close: closeSpy,
+      });
+
+      try {
+        const manager = new MCPSessionManager({
+          type: 'StdioConnectionParams',
+          serverParams: {command: 'test-command'},
+        });
+
+        const caught = await manager.createSession().catch((e: unknown) => e);
+        expect(caught).toBeInstanceOf(Error);
+        if (caught instanceof Error) {
+          expect(caught.message).toBe(
+            'Failed to create MCP session: connect boom',
+          );
+          expect(caught.cause).toBe(connectError);
+        }
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(manager.getActiveSessions()).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledWith(
+          'Error during MCP session creation cleanup: close boom',
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
   });
 

@@ -5,10 +5,12 @@
  */
 
 import {
+  createRunConfig,
   InvocationContext,
   LlmAgent,
   PluginManager,
   ReadonlyContext,
+  type RunConfig,
   Session,
 } from '@google/adk';
 import {Content} from '@google/genai';
@@ -33,6 +35,7 @@ function makeInvocationContext(
     session: Session;
     agentName: string;
     a2aMetadata: Record<string, unknown>;
+    runConfig: RunConfig;
   }> = {},
 ): InvocationContext {
   const agent = new LlmAgent({name: overrides.agentName ?? 'test-agent'});
@@ -44,6 +47,7 @@ function makeInvocationContext(
     session,
     userContent: overrides.userContent,
     a2aMetadata: overrides.a2aMetadata,
+    runConfig: overrides.runConfig,
     pluginManager: new PluginManager(),
   });
 }
@@ -137,5 +141,19 @@ describe('ReadonlyContext', () => {
     expect(ctx.session).toBe(session);
     expect(ctx.session.id).toBe('sess-obj');
     expect(ctx.session.appName).toBe('app-obj');
+  });
+
+  it('runConfig delegates to the underlying InvocationContext runConfig', () => {
+    const runConfig = createRunConfig({maxLlmCalls: 12});
+    const ic = makeInvocationContext({runConfig});
+    const ctx = new ReadonlyContext(ic);
+    expect(ctx.runConfig).toBe(runConfig);
+    expect(ctx.runConfig?.maxLlmCalls).toBe(12);
+  });
+
+  it('runConfig is undefined when not set on InvocationContext', () => {
+    const ic = makeInvocationContext();
+    const ctx = new ReadonlyContext(ic);
+    expect(ctx.runConfig).toBeUndefined();
   });
 });

@@ -5,6 +5,7 @@
  */
 
 import {
+  type ArtifactVersion,
   type AuthConfig,
   type AuthCredential,
   AuthCredentialTypes,
@@ -240,6 +241,65 @@ describe('Context', () => {
         filename: 'test-file.txt',
         version: undefined,
       });
+    });
+  });
+
+  describe('getArtifactVersion', () => {
+    it('delegates to artifactService.getArtifactVersion and returns the version info', async () => {
+      const expectedVersion: ArtifactVersion = {
+        version: 2,
+        canonicalUri:
+          'memory://apps/test-app/users/test-user/sessions/test-session-id/artifacts/report.txt/versions/2',
+        customMetadata: {source: 'unit'},
+        mimeType: 'text/plain',
+      };
+      const artifactService = createMockArtifactService({
+        getArtifactVersion: vi.fn().mockResolvedValue(expectedVersion),
+      });
+      const context = new Context({
+        invocationContext: createTestInvocationContext({artifactService}),
+      });
+
+      const latest = await context.getArtifactVersion('report.txt');
+      const specific = await context.getArtifactVersion('report.txt', 2);
+
+      expect(latest).toEqual(expectedVersion);
+      expect(specific).toEqual(expectedVersion);
+      expect(artifactService.getArtifactVersion).toHaveBeenNthCalledWith(1, {
+        filename: 'report.txt',
+        version: undefined,
+      });
+      expect(artifactService.getArtifactVersion).toHaveBeenNthCalledWith(2, {
+        filename: 'report.txt',
+        version: 2,
+      });
+    });
+
+    it('returns undefined when artifact version is not found', async () => {
+      const artifactService = createMockArtifactService({
+        getArtifactVersion: vi.fn().mockResolvedValue(undefined),
+      });
+      const context = new Context({
+        invocationContext: createTestInvocationContext({artifactService}),
+      });
+
+      const result = await context.getArtifactVersion('missing.txt', 1);
+
+      expect(result).toBeUndefined();
+      expect(artifactService.getArtifactVersion).toHaveBeenCalledWith({
+        filename: 'missing.txt',
+        version: 1,
+      });
+    });
+
+    it('rejects when artifactService is not initialized', async () => {
+      const context = new Context({
+        invocationContext: createTestInvocationContext(),
+      });
+
+      await expect(context.getArtifactVersion('report.txt')).rejects.toThrow(
+        'Artifact service is not initialized.',
+      );
     });
   });
 

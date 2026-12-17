@@ -16,6 +16,10 @@ import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
 import {AuthScheme} from '../../auth/auth_schemes.js';
 import {AuthConfig} from '../../auth/auth_tool.js';
+import {
+  FeatureName,
+  isFeatureEnabled,
+} from '../../features/feature_registry.js';
 import {base64Encode} from '../../utils/env_aware_utils.js';
 import {toGeminiSchema} from '../../utils/gemini_schema_util.js';
 import {
@@ -32,6 +36,51 @@ import {evaluateToolConfirmation} from '../tool_confirmation.js';
 
 import {mergeHeaders, resolveAuthConfig} from './mcp_auth_utils.js';
 import {MCPSessionManager} from './mcp_session_manager.js';
+
+/**
+ * Serialized character ceiling for an MCP `outputSchema` sent as
+ * `responseJsonSchema`. Large schemas with `$ref` entries expand significantly
+ * during model tokenization and can exceed the model's input token limit.
+ */
+const MAX_RESPONSE_JSON_SCHEMA_LENGTH = 16 * 1024;
+
+/**
+ * Bounded LRU cap on MCP tool names whose dropped `outputSchema` has already
+ * logged a warning. Keyed by server tool name because `McpToolset.getTools()`
+ * creates fresh `McpTool` instances on each call.
+ */
+const MAX_WARNED_OUTPUT_SCHEMA_DROPS = 1024;
+const warnedOutputSchemaDrops = new Set<string>();
+
+function logOutputSchemaDrop(
+  toolName: string,
+  warnKey: string,
+  serializedLength: number,
+): void {
+  const alreadyWarned = warnedOutputSchemaDrops.has(warnKey);
+  if (alreadyWarned) {
+    warnedOutputSchemaDrops.delete(warnKey);
+  }
+  warnedOutputSchemaDrops.add(warnKey);
+  if (warnedOutputSchemaDrops.size > MAX_WARNED_OUTPUT_SCHEMA_DROPS) {
+    const oldest = warnedOutputSchemaDrops.values().next().value;
+    if (oldest !== undefined) {
+      warnedOutputSchemaDrops.delete(oldest);
+    }
+  }
+
+  const message =
+    `Dropping outputSchema for MCP tool '${toolName}': serialized length ` +
+    `${serializedLength} exceeds ${MAX_RESPONSE_JSON_SCHEMA_LENGTH} ` +
+    'characters; sending it as responseJsonSchema can push the request past ' +
+    "the model's input token limit. Pass includeOutputSchema: true to always " +
+    'send it, or false to never send it.';
+  if (alreadyWarned) {
+    logger.debug(message);
+  } else {
+    logger.warn(message);
+  }
+}
 
 /**
  * Callback that supplies dynamic per-request HTTP headers for an MCP session
@@ -95,6 +144,15 @@ export interface McpToolOptions {
    * precedence over conflicting provider headers (matched case-insensitively).
    */
   headerProvider?: McpHeaderProvider;
+  /**
+   * Whether to include the MCP tool's `outputSchema` as `responseJsonSchema`
+   * when `FeatureName.JSON_SCHEMA_FOR_FUNC_DECL` is enabled. `true` always
+   * sends non-empty schemas regardless of size; `false` never sends it;
+   * `undefined` (default) drops schemas whose compact JSON serialization
+   * exceeds 16,384 characters, logging a warning once per tool name and debug
+   * messages afterwards.
+   */
+  includeOutputSchema?: boolean;
 }
 
 /**
@@ -216,10 +274,12 @@ export class McpTool extends BaseAuthenticatedTool {
   private readonly originalName: string;
   private readonly requireConfirmation: McpRequireConfirmation;
   private readonly headerProvider?: McpHeaderProvider;
+  private readonly includeOutputSchema?: boolean;
 
   /**
    * @param options The tool definition, session manager, and optional
-   *     authentication, confirmation, and header-provider configuration.
+   *     authentication, confirmation, header-provider, and output-schema
+   *     configuration.
    */
   constructor(options: McpToolOptions);
   /**
@@ -253,6 +313,7 @@ export class McpTool extends BaseAuthenticatedTool {
     this.originalName = options.originalName || options.mcpTool.name;
     this.requireConfirmation = options.requireConfirmation ?? false;
     this.headerProvider = options.headerProvider;
+    this.includeOutputSchema = options.includeOutputSchema;
   }
 
   /**
@@ -263,10 +324,41 @@ export class McpTool extends BaseAuthenticatedTool {
     return this.mcpTool;
   }
 
+  private resolveResponseJsonSchema(): unknown {
+    if (this.includeOutputSchema === false) {
+      return undefined;
+    }
+
+    const outputSchema = this.mcpTool.outputSchema;
+    if (!outputSchema || Object.keys(outputSchema).length === 0) {
+      return undefined;
+    }
+
+    if (this.includeOutputSchema === undefined) {
+      const serialized = JSON.stringify(outputSchema);
+      if (serialized.length > MAX_RESPONSE_JSON_SCHEMA_LENGTH) {
+        logOutputSchemaDrop(this.name, this.originalName, serialized.length);
+        return undefined;
+      }
+    }
+
+    return outputSchema;
+  }
+
   override _getDeclaration(): FunctionDeclaration {
+    if (isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL)) {
+      const responseJsonSchema = this.resolveResponseJsonSchema();
+      return {
+        name: this.name,
+        description: this.description,
+        parametersJsonSchema: this.mcpTool.inputSchema,
+        ...(responseJsonSchema !== undefined ? {responseJsonSchema} : {}),
+      };
+    }
+
     return {
-      name: this.mcpTool.name,
-      description: this.mcpTool.description,
+      name: this.name,
+      description: this.description,
       parameters: toGeminiSchema(this.mcpTool.inputSchema),
       // TODO: need revisit, refer to this
       // https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-result

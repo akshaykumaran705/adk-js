@@ -23,6 +23,7 @@ import {BaseMemoryService} from '../memory/base_memory_service.js';
 import {PluginManager} from '../plugins/plugin_manager.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {Session} from '../sessions/session.js';
+import type {BaseTool} from '../tools/base_tool.js';
 import {AsyncQueue} from '../utils/async_queue.js';
 import {isSegmentPrefix} from '../utils/branch_trie.js';
 import {newId} from '../utils/id_provider.js';
@@ -180,6 +181,10 @@ export interface InvocationContextParams {
    * invocation completes.
    */
   eventsCompactionConfig?: EventsCompactionConfig;
+  /**
+   * The cache of canonical tools for the current invocation step.
+   */
+  canonicalToolsCache?: BaseTool[];
 }
 
 /**
@@ -254,6 +259,40 @@ class InvocationCostManager {
       );
     }
   }
+}
+
+/**
+ * Per-transfer error state propagated from a transferred agent step to its
+ * transferring parent without swallowing callback throws or double-logging.
+ *
+ * @internal
+ */
+export type PropagatedStepErrorState =
+  | {kind: 'callbackError'; value: unknown}
+  | {kind: 'loggedUnknownError'; value: unknown};
+
+/**
+ * Per-transfer error sink carried on cloned child contexts during an agent
+ * transfer.
+ *
+ * @internal
+ */
+export interface TransferErrorSink {
+  readonly nodeToolDepth: number;
+  readonly propagated: PropagatedStepErrorState[];
+}
+
+const TRANSFER_ERROR_SINK_SYMBOL = Symbol('google.adk.transferErrorSink');
+const transferErrorSinks = new WeakMap<InvocationContext, TransferErrorSink>();
+
+interface InternalInvocationContextParams extends InvocationContextParams {
+  [TRANSFER_ERROR_SINK_SYMBOL]?: TransferErrorSink;
+}
+
+function hasTransferErrorSink(
+  params: InvocationContextParams,
+): params is InternalInvocationContextParams {
+  return TRANSFER_ERROR_SINK_SYMBOL in params;
 }
 
 /**
@@ -476,6 +515,11 @@ export class InvocationContext {
   eventsCompactionConfig?: EventsCompactionConfig;
 
   /**
+   * The cache of canonical tools for the current invocation step.
+   */
+  canonicalToolsCache?: BaseTool[];
+
+  /**
    * @param params The parameters for creating an invocation context.
    */
   constructor(params: InvocationContextParams) {
@@ -527,8 +571,22 @@ export class InvocationContext {
     this.invocationCostManager =
       (params as {invocationCostManager?: InvocationCostManager})
         .invocationCostManager ?? new InvocationCostManager();
+    const transferErrorSink = hasTransferErrorSink(params)
+      ? params[TRANSFER_ERROR_SINK_SYMBOL]
+      : undefined;
+    if (
+      transferErrorSink !== undefined &&
+      transferErrorSink.nodeToolDepth === this.nodeToolDepth
+    ) {
+      Object.defineProperty(this, TRANSFER_ERROR_SINK_SYMBOL, {
+        value: transferErrorSink,
+        enumerable: true,
+      });
+      transferErrorSinks.set(this, transferErrorSink);
+    }
     this.liveRequestQueue = params.liveRequestQueue;
     this.liveSessionResumptionHandle = params.liveSessionResumptionHandle;
+    this.canonicalToolsCache = params.canonicalToolsCache;
   }
 
   /**
@@ -782,7 +840,15 @@ export class InvocationContext {
    * fields (`session`, …) stay shared by reference.
    */
   clone(overrides: Partial<InvocationContextParams> = {}): InvocationContext {
-    return new InvocationContext({...this, ...overrides});
+    const clearToolsCache =
+      'agent' in overrides &&
+      overrides.agent !== this.agent &&
+      !('canonicalToolsCache' in overrides);
+    return new InvocationContext({
+      ...this,
+      ...overrides,
+      ...(clearToolsCache ? {canonicalToolsCache: undefined} : {}),
+    });
   }
 }
 
@@ -1372,4 +1438,32 @@ export function requireAgent(ctx: InvocationContext): BaseAgent {
     );
   }
   return ctx.agent;
+}
+
+/**
+ * Returns a copy of `ctx` carrying `sink` across cloned child and branch
+ * contexts without mutating `ctx`.
+ *
+ * @internal
+ */
+export function cloneWithTransferErrorSink(
+  ctx: InvocationContext,
+  sink: TransferErrorSink,
+): InvocationContext {
+  const params: InternalInvocationContextParams = {
+    ...ctx,
+    [TRANSFER_ERROR_SINK_SYMBOL]: sink,
+  };
+  return new InvocationContext(params);
+}
+
+/**
+ * Returns the active {@link TransferErrorSink} attached to `ctx`, if any.
+ *
+ * @internal
+ */
+export function getTransferErrorSink(
+  ctx: InvocationContext,
+): TransferErrorSink | undefined {
+  return transferErrorSinks.get(ctx);
 }
