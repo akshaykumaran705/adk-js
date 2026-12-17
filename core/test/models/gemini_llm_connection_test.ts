@@ -13,9 +13,10 @@ import {
   LiveServerSessionResumptionUpdate,
   Session,
 } from '@google/genai';
-import {beforeEach, describe, expect, it, Mocked, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, Mocked, vi} from 'vitest';
 import {GeminiLlmConnection} from '../../src/models/gemini_llm_connection.js';
 import {AsyncQueue} from '../../src/utils/async_queue.js';
+import {logger, LogLevel, setLogLevel} from '../../src/utils/logger.js';
 import {liveServerMessage} from '../utils/live_server_message_test_utils.js';
 
 describe('GeminiLlmConnection', () => {
@@ -30,6 +31,11 @@ describe('GeminiLlmConnection', () => {
       close: vi.fn(),
     } as unknown as Mocked<Session>;
     messageQueue = new AsyncQueue<LiveServerMessage>();
+  });
+
+  afterEach(() => {
+    setLogLevel(LogLevel.INFO);
+    vi.restoreAllMocks();
   });
 
   describe('sendHistory', () => {
@@ -76,6 +82,30 @@ describe('GeminiLlmConnection', () => {
       );
       await connection.sendHistory([]);
       expect(mockSession.sendClientContent).not.toHaveBeenCalled();
+    });
+
+    it('logs filtered history with inlineData redacted when debug logging is enabled', async () => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      setLogLevel(LogLevel.DEBUG);
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-2.5-flash',
+      );
+
+      await connection.sendHistory([
+        {
+          role: 'user',
+          parts: [
+            {inlineData: {data: 'secret-image-bytes', mimeType: 'image/png'}},
+          ],
+        },
+      ]);
+
+      expect(debugSpy).toHaveBeenCalledWith(
+        'Sending history to live connection:',
+        expect.stringContaining('<redacted 18 chars>'),
+      );
+      expect(debugSpy.mock.calls[0]?.[1]).not.toContain('secret-image-bytes');
     });
   });
 
@@ -298,6 +328,54 @@ describe('GeminiLlmConnection', () => {
         'Content must have parts.',
       );
     });
+
+    it('redacts inlineData when logging sendContent at debug level', async () => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      setLogLevel(LogLevel.DEBUG);
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-2.5-flash',
+      );
+
+      await connection.sendContent({
+        role: 'user',
+        parts: [
+          {inlineData: {data: 'secret-content-bytes', mimeType: 'image/png'}},
+        ],
+      });
+      expect(debugSpy).toHaveBeenCalledWith(
+        'Sending LLM new content:',
+        expect.stringContaining('<redacted 20 chars>'),
+      );
+      expect(debugSpy.mock.calls[0]?.[1]).not.toContain('secret-content-bytes');
+
+      debugSpy.mockClear();
+      await connection.sendContent({
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'call-1',
+              name: 'readImage',
+              response: {ok: true},
+              parts: [
+                {
+                  inlineData: {
+                    data: 'secret-tool-bytes',
+                    mimeType: 'image/png',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+      expect(debugSpy).toHaveBeenCalledWith(
+        'Sending LLM function response:',
+        expect.stringContaining('<redacted 17 chars>'),
+      );
+      expect(debugSpy.mock.calls[0]?.[1]).not.toContain('secret-tool-bytes');
+    });
   });
 
   describe('sendRealtime', () => {
@@ -391,6 +469,23 @@ describe('GeminiLlmConnection', () => {
       await connection.sendRealtime(blob);
 
       expect(mockSession.sendRealtimeInput).not.toHaveBeenCalled();
+    });
+
+    it('omits binary blob payload when logging sendRealtime at debug level', async () => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      setLogLevel(LogLevel.DEBUG);
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-2.5-flash',
+      );
+
+      await connection.sendRealtime({
+        mimeType: 'audio/pcm',
+        data: 'secret-audio-bytes',
+      });
+
+      expect(debugSpy).toHaveBeenCalledTimes(1);
+      expect(debugSpy).toHaveBeenCalledWith('Sending LLM Blob.');
     });
   });
 
