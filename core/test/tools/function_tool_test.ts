@@ -1001,6 +1001,70 @@ describe('FunctionTool', () => {
       });
     });
 
+    describe.each([
+      {
+        version: 'Zod 3',
+        readonlyStringArrayParam: z3.object({
+          artifactKey: z3.string(),
+          inputEditIds: z3.array(z3.string()).readonly(),
+        }),
+        stringResponse: z3.string(),
+        stringArrayParam: z3.object({
+          names: z3.array(z3.string()),
+        }),
+        readonlyStringArrayResponse: z3.array(z3.string()).readonly(),
+      },
+      {
+        version: 'Zod 4',
+        readonlyStringArrayParam: z4.object({
+          artifactKey: z4.string(),
+          inputEditIds: z4.array(z4.string()).readonly(),
+        }),
+        stringResponse: z4.string(),
+        stringArrayParam: z4.object({
+          names: z4.array(z4.string()),
+        }),
+        readonlyStringArrayResponse: z4.array(z4.string()).readonly(),
+      },
+    ])('$version readonly array declarations', (cases) => {
+      it('converts readonly array parameters and responses without emitting readOnly', () => {
+        const paramTool = new FunctionTool({
+          name: 'saveEditIds',
+          description: 'Saves a readonly array of edit IDs.',
+          parameters: cases.readonlyStringArrayParam,
+          response: cases.stringResponse,
+          execute: ({artifactKey, inputEditIds}) =>
+            `Saved ${inputEditIds.length} edit IDs for ${artifactKey}`,
+        });
+        const paramDecl = paramTool._getDeclaration();
+        expect(paramDecl.parameters).toEqual({
+          type: Type.OBJECT,
+          properties: {
+            artifactKey: {type: Type.STRING},
+            inputEditIds: {
+              type: Type.ARRAY,
+              items: {type: Type.STRING},
+            },
+          },
+          required: ['artifactKey', 'inputEditIds'],
+        });
+        expect(paramDecl.response).toEqual({type: Type.STRING});
+
+        const responseTool = new FunctionTool({
+          name: 'listNames',
+          description: 'Returns a readonly array of names.',
+          parameters: cases.stringArrayParam,
+          response: cases.readonlyStringArrayResponse,
+          execute: ({names}) => names,
+        });
+        const responseDecl = responseTool._getDeclaration();
+        expect(responseDecl.response).toEqual({
+          type: Type.ARRAY,
+          items: {type: Type.STRING},
+        });
+      });
+    });
+
     it('streams async generator items and injects inputStream in _callLive', async () => {
       const receivedStreams: unknown[] = [];
       const liveTool = new FunctionTool({
