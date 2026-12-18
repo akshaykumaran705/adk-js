@@ -17,13 +17,19 @@ import {
   type A2APartToGenAIPartConverter,
   type AdkEventToA2AEventsConverter,
   type AdkEventToA2AEventsConverterParams,
+  type FileUriPolicy,
   type GenAIPartToA2APartConverter,
+  allowFileUriPrefixes,
   convertEventToA2AEvents,
   createEvent,
   createEventActions,
 } from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {toA2AMessage, toAdkEvent} from '../../src/a2a/event_converter_utils.js';
+import {
+  enforceFileUriPolicyOnAdkEvent,
+  toA2AMessage,
+  toAdkEvent,
+} from '../../src/a2a/event_converter_utils.js';
 import type {ExecutorContext} from '../../src/a2a/executor_context.js';
 import * as envAwareUtils from '../../src/utils/env_aware_utils.js';
 import {logger} from '../../src/utils/logger.js';
@@ -1564,6 +1570,76 @@ describe('event_converter_utils', () => {
         },
       ]);
       expect(partialArtifactIds.size).toBe(0);
+    });
+  });
+
+  describe('enforceFileUriPolicyOnAdkEvent', () => {
+    function peerEvent(parts: Record<string, unknown>[]) {
+      return createEvent({
+        author: 'peer',
+        invocationId: 'inv-1',
+        content: {role: 'model', parts},
+      });
+    }
+
+    it('returns the original event when unchanged and validates options.policy', async () => {
+      const noContentEvent = createEvent({
+        author: 'peer',
+        invocationId: 'inv-1',
+      });
+      const emptyPartsEvent = peerEvent([]);
+      const allowedEvent = peerEvent([
+        {
+          fileData: {
+            fileUri: 'gs://public-bucket/doc.txt',
+            mimeType: 'text/plain',
+          },
+        },
+      ]);
+
+      await expect(
+        enforceFileUriPolicyOnAdkEvent(noContentEvent),
+      ).resolves.toBe(noContentEvent);
+      await expect(
+        enforceFileUriPolicyOnAdkEvent(emptyPartsEvent),
+      ).resolves.toBe(emptyPartsEvent);
+      await expect(
+        enforceFileUriPolicyOnAdkEvent(allowedEvent, {
+          policy: allowFileUriPrefixes(['gs://public-bucket/']),
+        }),
+      ).resolves.toBe(allowedEvent);
+      await expect(
+        enforceFileUriPolicyOnAdkEvent(noContentEvent, {
+          // Testing runtime guard against untyped JavaScript callers.
+          policy: 'allow' as unknown as FileUriPolicy,
+        }),
+      ).rejects.toThrow(TypeError);
+    });
+
+    it('blocks top-level fileData by default without mutating input and logs safe warnings', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const secretUri = 'gs://private-bucket/secret-report.pdf?token=abc';
+      const originalEvent = peerEvent([
+        {text: 'before'},
+        {fileData: {fileUri: secretUri, mimeType: 'application/pdf'}},
+      ]);
+      const snapshot = structuredClone(originalEvent.content);
+
+      const filtered = await enforceFileUriPolicyOnAdkEvent(originalEvent);
+
+      expect(originalEvent.content).toEqual(snapshot);
+      expect(filtered).not.toBe(originalEvent);
+      expect(filtered.content?.parts).toEqual([
+        {text: 'before'},
+        {text: '[Blocked file URI]'},
+      ]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Blocked disallowed peer fileData URI under A2A file URI policy.',
+      );
+      const warningMessage = String(warnSpy.mock.calls[0]?.[0]);
+      expect(warningMessage).not.toContain('private-bucket');
+      expect(warningMessage).not.toContain('token=abc');
     });
   });
 });

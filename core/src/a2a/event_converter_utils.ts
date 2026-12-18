@@ -24,6 +24,13 @@ import {createEventActions} from '../events/event_actions.js';
 import {withoutInternalMetadata} from '../events/internal_metadata.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
+import {
+  resolveFileUriPolicy,
+  sanitizeContentFileUris,
+  type BlockedFileUriReason,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
+} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {
   A2AEvent,
@@ -47,12 +54,12 @@ import {
   getA2AEventMetadata,
 } from './metadata_converter_utils.js';
 import {
-  type A2APartToGenAIPartConverter,
-  type GenAIPartToA2APartConverter,
   normalizeConvertedParts,
   toA2APart,
   toA2AParts,
   toGenAIPart,
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
 } from './part_converter_utils.js';
 
 /**
@@ -607,5 +614,74 @@ function convertA2APartsToAdkParts(
   return {
     parts,
     longRunningToolIds: [...longRunningToolIdSet],
+  };
+}
+
+/** Options for {@link enforceFileUriPolicyOnAdkEvent}. */
+export interface EnforceFileUriPolicyOptions {
+  /** Policy predicate deciding whether peer-supplied file URIs are allowed. */
+  readonly policy?: FileUriPolicy;
+  /** Caller context forwarded to `policy` alongside each part's `mimeType`. */
+  readonly context?: Omit<FileUriPolicyContext, 'mimeType'>;
+}
+
+const BLOCKED_FILE_URI_WARNING_MESSAGES: Record<BlockedFileUriReason, string> =
+  {
+    malformed_part:
+      'Blocked malformed peer content part under A2A file URI policy.',
+    disallowed_file_data:
+      'Blocked disallowed peer fileData URI under A2A file URI policy.',
+    malformed_function_response:
+      'Blocked malformed peer functionResponse payload under A2A file URI policy.',
+    malformed_function_response_parts:
+      'Blocked malformed peer functionResponse.parts payload under A2A file URI policy.',
+    malformed_nested_part:
+      'Blocked malformed nested part inside peer functionResponse under A2A file URI policy.',
+    disallowed_nested_file_data:
+      'Blocked disallowed nested fileData URI in peer functionResponse under A2A file URI policy.',
+  };
+
+/**
+ * Enforces a {@link FileUriPolicy} across an ADK event converted from a peer
+ * A2A payload without mutating the input event.
+ *
+ * Replaces disallowed or malformed top-level `fileData` parts with
+ * `{text: '[Blocked file URI]'}`, strips disallowed nested
+ * `functionResponse.parts[].fileData` entries with sibling placeholder text
+ * parts, and never echoes blocked URIs into warnings or replacement text.
+ *
+ * Note: When streaming artifact updates are aggregated by
+ * `A2ARemoteAgentRunProcessor`, non-thought text parts are concatenated without
+ * separators, so `{text: '[Blocked file URI]'}` adjacent to surrounding text
+ * chunks merges directly into the aggregated text.
+ */
+export async function enforceFileUriPolicyOnAdkEvent(
+  event: AdkEvent,
+  options: EnforceFileUriPolicyOptions = {},
+): Promise<AdkEvent> {
+  const policy = resolveFileUriPolicy(
+    options.policy,
+    'enforceFileUriPolicyOnAdkEvent policy',
+  );
+  const content = event.content;
+  if (content === undefined) {
+    return event;
+  }
+
+  const sanitizedContent = await sanitizeContentFileUris(content, {
+    policy,
+    context: options.context,
+    onBlocked: (reason) => {
+      logger.warn(BLOCKED_FILE_URI_WARNING_MESSAGES[reason]);
+    },
+  });
+
+  if (sanitizedContent === content) {
+    return event;
+  }
+
+  return {
+    ...event,
+    content: sanitizedContent,
   };
 }

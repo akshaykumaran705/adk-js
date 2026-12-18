@@ -14,10 +14,15 @@ import {
 } from '@a2a-js/sdk';
 import {Client} from '@a2a-js/sdk/client';
 import {
-  ExecutionEventBus,
-  RequestContext,
+  DefaultRequestHandler,
+  type ExecutionEventBus,
+  InMemoryPushNotificationStore,
+  InMemoryTaskStore,
+  type PushNotificationSender,
+  type PushNotificationStore,
+  type RequestContext,
   ServerCallContext,
-  TaskStore,
+  type TaskStore,
 } from '@a2a-js/sdk/server';
 import {
   A2A_METADATA_KEY,
@@ -32,8 +37,9 @@ import {
   Runner,
   Session,
 } from '@google/adk';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import type {AddressInfo} from 'node:net';
-import {beforeEach, describe, expect, it, Mocked, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, Mocked, vi} from 'vitest';
 import {MessageRole} from '../../src/a2a/a2a_event.js';
 import {A2AAgentExecutor} from '../../src/a2a/agent_executor.js';
 import {
@@ -41,6 +47,33 @@ import {
   getA2aRequestMetadata,
 } from '../../src/a2a/request_metadata.js';
 import {PluginManager} from '../../src/plugins/plugin_manager.js';
+import {logger} from '../../src/utils/logger.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('../../src/utils/ssrf_guard.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/utils/ssrf_guard.js')>();
+  return {
+    ...actual,
+    resolveHostAddresses: async (hostname: string) => {
+      if (actual.isIpAddress(hostname)) {
+        return [hostname];
+      }
+      const records = await lookupMock(hostname, {all: true});
+      const addresses = [...new Set(records.map((r) => r.address))];
+      if (addresses.length === 0) {
+        throw new Error(`Unable to resolve host: ${hostname}`);
+      }
+      return addresses;
+    },
+  };
+});
 
 class MockAgent extends BaseAgent {
   constructor() {
@@ -105,195 +138,810 @@ describe('A2A Request Metadata Propagation', () => {
   });
 
   describe('AdkDefaultRequestHandler', () => {
-    it('tracks metadata in requestMetadataStore during sendMessage and cleans up after settlement', async () => {
-      const agentCard = {
-        name: 'test-card',
-        description: 'test-desc',
-        defaultInputModes: ['text'],
-        defaultOutputModes: ['text'],
-        capabilities: {},
-      } as unknown as AgentCard;
-      const taskStore = {
-        load: vi.fn().mockResolvedValue(undefined),
-        save: vi.fn().mockResolvedValue(undefined),
-        list: vi.fn().mockResolvedValue([]),
-      } as unknown as TaskStore;
-
-      let capturedMetadataDuringExecution: Record<string, unknown> | undefined;
-      const agentExecutor = {
-        execute: vi.fn(
-          async (ctx: RequestContext, eventBus: ExecutionEventBus) => {
-            capturedMetadataDuringExecution = getA2aRequestMetadata(ctx);
-            eventBus.publish({
-              kind: 'message',
-              messageId: 'res-msg-1',
-              role: MessageRole.AGENT,
-              parts: [{kind: 'text', text: 'done'}],
-            });
-          },
-        ),
-        cancelTask: vi.fn(),
-      };
-
-      const handler = new AdkDefaultRequestHandler(
-        agentCard,
-        taskStore,
-        agentExecutor,
-      );
-
-      const expectedMetadata = {'https://test.extension': {auth: 'token-abc'}};
-      const message: Message = {
-        kind: 'message',
-        messageId: 'msg-unique-1',
-        role: MessageRole.USER,
-        parts: [{kind: 'text', text: 'hello'}],
-      };
-      const params: MessageSendParams = {
-        message,
-        metadata: expectedMetadata,
-      };
-
-      const result = await handler.sendMessage(
-        params,
-        undefined as unknown as ServerCallContext,
-      );
-
-      // Verify executor received the metadata during execution
-      expect(capturedMetadataDuringExecution).toEqual(expectedMetadata);
-      // Verify metadata is cleaned up after settlement
-      expect(
-        getA2aRequestMetadata({
-          userMessage: message,
-        } as unknown as RequestContext),
-      ).toBeUndefined();
-      expect(result).toBeDefined();
+    afterEach(() => {
+      vi.restoreAllMocks();
     });
 
-    it('tracks metadata in requestMetadataStore during sendMessageStream and cleans up', async () => {
+    function createDeferred<T = void>() {
+      let resolve: (value: T | PromiseLike<T>) => void = () => {};
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return {promise, resolve};
+    }
+
+    function agentMessage(messageId: string, text = 'done'): Message {
+      return {
+        kind: 'message',
+        messageId,
+        role: MessageRole.AGENT,
+        parts: [{kind: 'text', text}],
+      };
+    }
+
+    function getUserText(ctx: RequestContext): string {
+      const part = ctx.userMessage.parts[0];
+      return part?.kind === 'text' ? part.text : '';
+    }
+
+    function buildUserParams({
+      messageId,
+      taskId,
+      text = 'hello',
+      metadata,
+      configuration,
+    }: {
+      messageId: string;
+      taskId?: string;
+      text?: string;
+      metadata?: Record<string, unknown>;
+      configuration?: MessageSendParams['configuration'];
+    }): MessageSendParams {
+      return {
+        message: {
+          kind: 'message',
+          messageId,
+          ...(taskId !== undefined ? {taskId} : {}),
+          role: MessageRole.USER,
+          parts: [{kind: 'text', text}],
+        },
+        ...(metadata !== undefined ? {metadata} : {}),
+        ...(configuration !== undefined ? {configuration} : {}),
+      };
+    }
+
+    function buildTestHandler({
+      streaming = false,
+      capabilities,
+      taskStore = new InMemoryTaskStore(),
+      pushNotificationStore,
+      pushNotificationSender,
+      extendedAgentCardProvider,
+      execute,
+    }: {
+      streaming?: boolean;
+      capabilities?: Record<string, unknown>;
+      taskStore?: TaskStore;
+      pushNotificationStore?: PushNotificationStore;
+      pushNotificationSender?: PushNotificationSender;
+      extendedAgentCardProvider?: AgentCard;
+      execute?: (
+        ctx: RequestContext,
+        eventBus: ExecutionEventBus,
+      ) => Promise<void>;
+    } = {}): AdkDefaultRequestHandler {
       const agentCard = {
         name: 'test-card',
         description: 'test-desc',
         defaultInputModes: ['text'],
         defaultOutputModes: ['text'],
-        capabilities: {streaming: true},
+        capabilities: capabilities ?? (streaming ? {streaming: true} : {}),
+        ...(extendedAgentCardProvider !== undefined
+          ? {supportsAuthenticatedExtendedCard: true}
+          : {}),
       } as unknown as AgentCard;
-      const taskStore = {
-        load: vi.fn().mockResolvedValue(undefined),
-        save: vi.fn().mockResolvedValue(undefined),
-        list: vi.fn().mockResolvedValue([]),
-      } as unknown as TaskStore;
-
-      let capturedMetadataDuringExecution: Record<string, unknown> | undefined;
-      const agentExecutor = {
-        execute: vi.fn(
-          async (ctx: RequestContext, eventBus: ExecutionEventBus) => {
-            capturedMetadataDuringExecution = getA2aRequestMetadata(ctx);
-            eventBus.publish({
-              kind: 'message',
-              messageId: 'res-1',
-              role: MessageRole.AGENT,
-              parts: [{kind: 'text', text: 'streamed response'}],
-            });
-          },
-        ),
-        cancelTask: vi.fn(),
-      };
-
-      const handler = new AdkDefaultRequestHandler(
+      return new AdkDefaultRequestHandler(
         agentCard,
         taskStore,
-        agentExecutor,
+        {
+          execute: vi.fn(
+            execute ??
+              (async (ctx, eventBus) => {
+                eventBus.publish({
+                  kind: 'task',
+                  id: ctx.taskId,
+                  contextId: ctx.contextId,
+                  status: {state: 'completed'},
+                });
+                eventBus.finished();
+              }),
+          ),
+          cancelTask: vi.fn(),
+        },
+        undefined,
+        pushNotificationStore,
+        pushNotificationSender,
+        extendedAgentCardProvider,
       );
+    }
 
-      const expectedMetadata = {'https://stream.extension': {mode: 'realtime'}};
-      const message: Message = {
-        kind: 'message',
-        messageId: 'msg-stream-1',
-        role: MessageRole.USER,
-        parts: [{kind: 'text', text: 'hello stream'}],
-      };
-      const params: MessageSendParams = {
-        message,
-        metadata: expectedMetadata,
-      };
+    it('propagates params.metadata via AsyncLocalStorage during sendMessage and clears it after settlement', async () => {
+      const captured: Array<Record<string, unknown> | undefined> = [];
+      const handler = buildTestHandler({
+        execute: async (ctx, eventBus) => {
+          captured.push(getA2aRequestMetadata(ctx));
+          eventBus.publish(agentMessage('res-msg-1'));
+        },
+      });
 
+      const expected = {'https://test.extension': {auth: 'token-abc'}};
+      const result = await handler.sendMessage(
+        buildUserParams({messageId: 'msg-unique-1', metadata: expected}),
+      );
+      await handler.sendMessage(buildUserParams({messageId: 'msg-unique-1'}));
+
+      expect(result).toBeDefined();
+      expect(captured).toEqual([expected, undefined]);
+    });
+
+    it('propagates params.metadata via AsyncLocalStorage during sendMessageStream and clears it after settlement', async () => {
+      const captured: Array<Record<string, unknown> | undefined> = [];
+      const handler = buildTestHandler({
+        streaming: true,
+        execute: async (ctx, eventBus) => {
+          captured.push(getA2aRequestMetadata(ctx));
+          eventBus.publish(agentMessage('res-1', 'streamed response'));
+        },
+      });
+
+      const expected = {'https://stream.extension': {mode: 'realtime'}};
       const events: (
         Message | Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
       )[] = [];
       for await (const event of handler.sendMessageStream(
-        params,
-        undefined as unknown as ServerCallContext,
+        buildUserParams({
+          messageId: 'msg-stream-1',
+          text: 'hello stream',
+          metadata: expected,
+        }),
       )) {
         events.push(event);
       }
+      for await (const _ of handler.sendMessageStream(
+        buildUserParams({
+          messageId: 'msg-stream-1',
+          text: 'hello stream again',
+        }),
+      )) {
+        // drain
+      }
 
-      expect(capturedMetadataDuringExecution).toEqual(expectedMetadata);
-      expect(
-        getA2aRequestMetadata({
-          userMessage: message,
-        } as unknown as RequestContext),
-      ).toBeUndefined();
       expect(events.length).toBeGreaterThan(0);
+      expect(captured).toEqual([expected, undefined]);
     });
 
     it('works normally when params.metadata is omitted', async () => {
-      const agentCard = {
-        name: 'test-card',
-        description: 'test-desc',
-        defaultInputModes: ['text'],
-        defaultOutputModes: ['text'],
-        capabilities: {},
-      } as unknown as AgentCard;
-      const taskStore = {
-        load: vi.fn().mockResolvedValue(undefined),
-        save: vi.fn().mockResolvedValue(undefined),
-        list: vi.fn().mockResolvedValue([]),
-      } as unknown as TaskStore;
+      let captured: Record<string, unknown> | undefined = {initial: true};
+      const handler = buildTestHandler({
+        execute: async (ctx, eventBus) => {
+          captured = getA2aRequestMetadata(ctx);
+          eventBus.publish(agentMessage('res-msg-2'));
+        },
+      });
 
-      let capturedMetadataDuringExecution: Record<string, unknown> | undefined =
-        {initial: true};
-      const agentExecutor = {
-        execute: vi.fn(
-          async (ctx: RequestContext, eventBus: ExecutionEventBus) => {
-            capturedMetadataDuringExecution = getA2aRequestMetadata(ctx);
-            eventBus.publish({
-              kind: 'message',
-              messageId: 'res-msg-2',
-              role: MessageRole.AGENT,
-              parts: [{kind: 'text', text: 'done'}],
-            });
-          },
-        ),
-        cancelTask: vi.fn(),
-      };
+      await handler.sendMessage(buildUserParams({messageId: 'msg-no-meta'}));
 
-      const handler = new AdkDefaultRequestHandler(
-        agentCard,
-        taskStore,
-        agentExecutor,
+      expect(captured).toBeUndefined();
+    });
+
+    it('isolates concurrent sendMessage calls sharing the same messageId', async () => {
+      const firstStarted = createDeferred();
+      const secondStarted = createDeferred();
+      const gate = createDeferred();
+      const seen: Array<{
+        text: string;
+        metadata: Record<string, unknown> | undefined;
+      }> = [];
+
+      const handler = buildTestHandler({
+        execute: async (ctx, eventBus) => {
+          const text = getUserText(ctx);
+          (text === 'first' ? firstStarted : secondStarted).resolve();
+          await gate.promise;
+          seen.push({text, metadata: getA2aRequestMetadata(ctx)});
+          eventBus.publish(agentMessage(`res-${text}`, 'ok'));
+        },
+      });
+
+      const firstPromise = handler.sendMessage(
+        buildUserParams({
+          messageId: 'shared-msg-id',
+          text: 'first',
+          metadata: {tenant: 'alpha'},
+        }),
+      );
+      await firstStarted.promise;
+      const secondPromise = handler.sendMessage(
+        buildUserParams({
+          messageId: 'shared-msg-id',
+          text: 'second',
+          metadata: {tenant: 'beta'},
+        }),
+      );
+      await secondStarted.promise;
+
+      gate.resolve();
+      await Promise.all([firstPromise, secondPromise]);
+
+      expect(seen).toEqual(
+        expect.arrayContaining([
+          {text: 'first', metadata: {tenant: 'alpha'}},
+          {text: 'second', metadata: {tenant: 'beta'}},
+        ]),
+      );
+    });
+
+    it('isolates concurrent sendMessageStream calls sharing the same messageId across interleaved next() steps', async () => {
+      const gate = createDeferred();
+      const handler = buildTestHandler({
+        streaming: true,
+        execute: async (ctx, eventBus) => {
+          const text = getUserText(ctx);
+          eventBus.publish({
+            kind: 'task',
+            id: ctx.taskId,
+            contextId: ctx.contextId,
+            status: {
+              state: 'working',
+              message: agentMessage(
+                `${text}-1`,
+                JSON.stringify(getA2aRequestMetadata(ctx)),
+              ),
+            },
+          });
+          await gate.promise;
+          eventBus.publish({
+            kind: 'status-update',
+            taskId: ctx.taskId,
+            contextId: ctx.contextId,
+            status: {
+              state: 'completed',
+              message: agentMessage(
+                `${text}-2`,
+                JSON.stringify(getA2aRequestMetadata(ctx)),
+              ),
+            },
+            final: true,
+          });
+        },
+      });
+
+      const streamA = handler.sendMessageStream(
+        buildUserParams({
+          messageId: 'shared-stream-id',
+          text: 'a',
+          metadata: {tenant: 'stream-alpha'},
+        }),
+      );
+      const streamB = handler.sendMessageStream(
+        buildUserParams({
+          messageId: 'shared-stream-id',
+          text: 'b',
+          metadata: {tenant: 'stream-beta'},
+        }),
       );
 
-      const message: Message = {
-        kind: 'message',
-        messageId: 'msg-no-meta',
-        role: MessageRole.USER,
-        parts: [{kind: 'text', text: 'hello'}],
-      };
-      const params: MessageSendParams = {
-        message,
-      };
+      const a1 = await streamA.next();
+      const b1 = await streamB.next();
+      gate.resolve();
+      const a2 = await streamA.next();
+      const b2 = await streamB.next();
+
+      expect((await streamA.next()).done).toBe(true);
+      expect((await streamB.next()).done).toBe(true);
+      expect([a1.value, a2.value]).toMatchObject([
+        {status: {message: {parts: [{text: '{"tenant":"stream-alpha"}'}]}}},
+        {status: {message: {parts: [{text: '{"tenant":"stream-alpha"}'}]}}},
+      ]);
+      expect([b1.value, b2.value]).toMatchObject([
+        {status: {message: {parts: [{text: '{"tenant":"stream-beta"}'}]}}},
+        {status: {message: {parts: [{text: '{"tenant":"stream-beta"}'}]}}},
+      ]);
+    });
+
+    it('prevents nested sendMessage and sendMessageStream calls with undefined metadata from inheriting outer metadata', async () => {
+      let nestedSendMeta: Record<string, unknown> | undefined = {stale: true};
+      let nestedStreamMeta: Record<string, unknown> | undefined = {stale: true};
+
+      const handler = buildTestHandler({
+        streaming: true,
+        execute: async (ctx, eventBus) => {
+          const text = getUserText(ctx);
+          if (text === 'outer-send') {
+            await handler.sendMessage(
+              buildUserParams({messageId: 'inner-send-id', text: 'inner-send'}),
+            );
+          } else if (text === 'inner-send') {
+            nestedSendMeta = getA2aRequestMetadata(ctx);
+          } else if (text === 'outer-stream') {
+            for await (const _ of handler.sendMessageStream(
+              buildUserParams({
+                messageId: 'inner-stream-id',
+                text: 'inner-stream',
+              }),
+            )) {
+              // drain
+            }
+          } else if (text === 'inner-stream') {
+            nestedStreamMeta = getA2aRequestMetadata(ctx);
+          }
+          eventBus.publish(agentMessage(`res-${text}`));
+        },
+      });
 
       await handler.sendMessage(
-        params,
-        undefined as unknown as ServerCallContext,
+        buildUserParams({
+          messageId: 'outer-send-id',
+          text: 'outer-send',
+          metadata: {secret: 'outer-token'},
+        }),
+      );
+      for await (const _ of handler.sendMessageStream(
+        buildUserParams({
+          messageId: 'outer-stream-id',
+          text: 'outer-stream',
+          metadata: {secret: 'outer-stream-token'},
+        }),
+      )) {
+        // drain
+      }
+
+      expect(nestedSendMeta).toBeUndefined();
+      expect(nestedStreamMeta).toBeUndefined();
+    });
+
+    it('binds AsyncLocalStorage across next(), throw(), and return() and skips return() on next() error', async () => {
+      const dummyCtx = {
+        userMessage: buildUserParams({messageId: 'm-ops'}).message,
+      } as unknown as RequestContext;
+      const seen: Array<[string, Record<string, unknown> | undefined]> = [];
+      const record = (op: string) =>
+        seen.push([op, getA2aRequestMetadata(dummyCtx)]);
+      const failingReturnSpy = vi.fn(async () => ({
+        value: undefined,
+        done: true as const,
+      }));
+
+      vi.spyOn(DefaultRequestHandler.prototype, 'sendMessageStream')
+        .mockImplementationOnce(() => {
+          record('init');
+          return {
+            next: async () => {
+              record('next');
+              return {value: agentMessage('ev-1'), done: false};
+            },
+            return: async () => {
+              record('return');
+              return {value: undefined, done: true};
+            },
+            throw: async (err?: unknown) => {
+              record('throw');
+              throw err;
+            },
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+          };
+        })
+        .mockImplementationOnce(() => ({
+          next: async () => {
+            throw new Error('next failed');
+          },
+          return: failingReturnSpy,
+          throw: async (err?: unknown) => {
+            throw err;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        }));
+
+      const handler = buildTestHandler({
+        streaming: true,
+        execute: async () => {},
+      });
+      const expected = {traceId: 'ops-123'};
+
+      const stream = handler.sendMessageStream(
+        buildUserParams({messageId: 'm-ops', metadata: expected}),
+      );
+      await stream.next();
+      await expect(stream.throw(new Error('thrown'))).rejects.toThrow('thrown');
+      await stream.return();
+      expect(seen).toEqual([
+        ['init', expected],
+        ['next', expected],
+        ['throw', expected],
+        ['return', expected],
+      ]);
+
+      const failing = handler.sendMessageStream(
+        buildUserParams({messageId: 'm-fail', metadata: expected}),
+      );
+      await expect(failing.next()).rejects.toThrow('next failed');
+      expect(failingReturnSpy).not.toHaveBeenCalled();
+    });
+
+    describe('push notification SSRF guard', () => {
+      beforeEach(() => {
+        lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+      });
+
+      async function dispatchPushExpectingWarning({
+        pushNotificationStore,
+        pushNotificationConfig,
+        fetchImpl,
+      }: {
+        pushNotificationStore?: PushNotificationStore;
+        pushNotificationConfig?: {id: string; url: string; token?: string};
+        fetchImpl?: typeof fetch;
+      }) {
+        const warnDone = createDeferred();
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {
+          warnDone.resolve();
+        });
+        const fetchSpy = fetchImpl
+          ? vi.spyOn(globalThis, 'fetch').mockImplementation(fetchImpl)
+          : vi.spyOn(globalThis, 'fetch');
+        const handler = buildTestHandler({
+          capabilities: {pushNotifications: true},
+          pushNotificationStore,
+        });
+        const rejections: unknown[] = [];
+        const onRejection = (reason: unknown) => rejections.push(reason);
+        process.on('unhandledRejection', onRejection);
+        try {
+          await handler.sendMessage(
+            buildUserParams({
+              messageId: 'm-push-warn',
+              ...(pushNotificationConfig
+                ? {configuration: {pushNotificationConfig}}
+                : {}),
+            }),
+          );
+          await warnDone.promise;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        } finally {
+          process.off('unhandledRejection', onRejection);
+        }
+        expect(rejections).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        return {fetchSpy, logText: String(warnSpy.mock.calls[0]?.[0])};
+      }
+
+      it.each([
+        {label: 'omitted', capabilities: {}, useCustomStore: false},
+        {
+          label: 'false',
+          capabilities: {pushNotifications: false},
+          useCustomStore: false,
+        },
+        {
+          label: 'false with custom store',
+          capabilities: {pushNotifications: false},
+          useCustomStore: true,
+        },
+      ])(
+        'disables push notifications when pushNotifications is $label',
+        async ({capabilities, useCustomStore}) => {
+          const fetchSpy = vi.spyOn(globalThis, 'fetch');
+          const handler = buildTestHandler({
+            capabilities,
+            pushNotificationStore: useCustomStore
+              ? new InMemoryPushNotificationStore()
+              : undefined,
+          });
+          const config = {id: 'cfg-off', url: 'https://93.184.216.34/hook'};
+
+          await expect(
+            handler.setTaskPushNotificationConfig({
+              taskId: 'task-off',
+              pushNotificationConfig: config,
+            }),
+          ).rejects.toThrow();
+          await handler.sendMessage(
+            buildUserParams({
+              messageId: 'm-off',
+              configuration: {pushNotificationConfig: config},
+            }),
+          );
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(fetchSpy).not.toHaveBeenCalled();
+        },
       );
 
-      expect(capturedMetadataDuringExecution).toBeUndefined();
-      expect(
-        getA2aRequestMetadata({
-          userMessage: message,
-        } as unknown as RequestContext),
-      ).toBeUndefined();
+      it.each([
+        {
+          label: 'loopback URL with credentials and query',
+          url: `http://${'user'}:${'secret'}@127.0.0.1:8080/path-secret?apiKey=topsecret`,
+          dns: ['127.0.0.1'],
+          leaks: ['user', 'secret', 'path-secret', 'topsecret'],
+        },
+        {
+          label: 'hostname resolving to private IP',
+          url: 'https://internal.webhook.example/services/secret-seg?token=leakcheck',
+          dns: ['10.1.2.3'],
+          leaks: ['secret-seg', 'leakcheck'],
+        },
+      ])(
+        'blocks $label without calling fetch, rejecting, or leaking secrets',
+        async ({url, dns, leaks}) => {
+          lookupMock.mockResolvedValue(
+            dns.map((address) => ({address, family: 4})),
+          );
+          const {fetchSpy, logText} = await dispatchPushExpectingWarning({
+            pushNotificationConfig: {id: 'cfg-ssrf', url},
+          });
+
+          expect(fetchSpy).not.toHaveBeenCalled();
+          for (const secret of leaks) {
+            expect(logText).not.toContain(secret);
+          }
+        },
+      );
+
+      it('delivers valid push notifications with redirect: error, omits empty tokens, uses custom store, and forwards extendedAgentCardProvider', async () => {
+        let fetchCount = 0;
+        const done = createDeferred();
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockImplementation(async () => {
+            if (++fetchCount === 2) done.resolve();
+            return new Response(null, {status: 200});
+          });
+
+        const taskStore = new InMemoryTaskStore();
+        await taskStore.save({
+          kind: 'task',
+          id: 'task-ok',
+          contextId: 'ctx-ok',
+          status: {state: 'submitted'},
+        });
+        const pushStore = new InMemoryPushNotificationStore();
+        await pushStore.save('task-ok', {
+          id: 'cfg-token',
+          url: 'https://93.184.216.34/hook',
+          token: 'direct-tok',
+        });
+        await pushStore.save('task-ok', {
+          id: 'cfg-empty-token',
+          url: 'https://webhook.example/no-token',
+          token: '',
+        });
+        const extendedCard = {
+          name: 'direct-extended-card',
+          description: 'extended card',
+          defaultInputModes: ['text'],
+          defaultOutputModes: ['text'],
+          capabilities: {pushNotifications: true},
+        } as unknown as AgentCard;
+
+        const handler = buildTestHandler({
+          capabilities: {pushNotifications: true},
+          taskStore,
+          pushNotificationStore: pushStore,
+          extendedAgentCardProvider: extendedCard,
+          execute: async (ctx, eventBus) => {
+            eventBus.publish({
+              kind: 'status-update',
+              taskId: ctx.taskId,
+              contextId: ctx.contextId,
+              status: {state: 'completed'},
+              final: true,
+            });
+            eventBus.finished();
+          },
+        });
+
+        const result = (await handler.sendMessage(
+          buildUserParams({messageId: 'm-ok', taskId: 'task-ok'}),
+        )) as Task;
+        await done.promise;
+
+        const body = JSON.stringify(result);
+        expect(lookupMock).toHaveBeenCalledTimes(1);
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(fetchSpy).toHaveBeenCalledWith(
+          'https://93.184.216.34/hook',
+          expect.objectContaining({
+            method: 'POST',
+            redirect: 'error',
+            body,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-A2A-Notification-Token': 'direct-tok',
+            },
+          }),
+        );
+        expect(fetchSpy).toHaveBeenCalledWith(
+          'https://webhook.example/no-token',
+          expect.objectContaining({
+            method: 'POST',
+            redirect: 'error',
+            body,
+            headers: {'Content-Type': 'application/json'},
+          }),
+        );
+        await expect(
+          handler.getAuthenticatedExtendedAgentCard(
+            new ServerCallContext(undefined, {
+              isAuthenticated: true,
+              userName: 'alice',
+            }),
+          ),
+        ).resolves.toEqual(extendedCard);
+      });
+
+      it.each([
+        {
+          label: 'store.load rejection',
+          setupStore: (store: PushNotificationStore) => {
+            vi.spyOn(store, 'load').mockRejectedValue(new Error('store down'));
+          },
+          expectFetchCalled: false,
+        },
+        {
+          label: 'invalid CRLF token header',
+          pushNotificationConfig: {
+            id: 'cfg-bad-token',
+            url: 'https://webhook.example/hook?secret=q1',
+            token: 'secret-tok\r\nX-Injected: evil',
+          },
+          expectFetchCalled: false,
+        },
+        {
+          label: 'fetch redirect error',
+          pushNotificationConfig: {
+            id: 'cfg-redir',
+            url: 'https://webhook.example/hook?secret=q1',
+          },
+          fetchImpl: async () => {
+            throw new TypeError('redirect mode is set to error');
+          },
+          expectFetchCalled: true,
+        },
+        {
+          label: 'HTTP 502 response with secret path and token',
+          pushNotificationConfig: {
+            id: 'cfg-502',
+            url: 'https://webhook.example/api/webhooks/path-secret-xyz?secret=q1',
+            token: 'secret-tok',
+          },
+          fetchImpl: async () => new Response('bad gateway', {status: 502}),
+          expectFetchCalled: true,
+        },
+      ])(
+        'never rejects or leaks secrets on $label',
+        async ({
+          setupStore,
+          pushNotificationConfig,
+          fetchImpl,
+          expectFetchCalled,
+        }) => {
+          const store = new InMemoryPushNotificationStore();
+          setupStore?.(store);
+          const {fetchSpy, logText} = await dispatchPushExpectingWarning({
+            pushNotificationStore: store,
+            pushNotificationConfig,
+            fetchImpl,
+          });
+
+          expect(fetchSpy).toHaveBeenCalledTimes(expectFetchCalled ? 1 : 0);
+          for (const s of [
+            'secret=q1',
+            'path-secret-xyz',
+            'X-Injected',
+            'secret-tok',
+          ]) {
+            expect(logText).not.toContain(s);
+          }
+        },
+      );
+
+      it('preserves an explicit custom pushNotificationSender passed to AdkDefaultRequestHandler', async () => {
+        const senderCalled = createDeferred<Task>();
+        const customSender: PushNotificationSender = {
+          send: vi.fn(async (task: Task) => senderCalled.resolve(task)),
+        };
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+        const handler = buildTestHandler({
+          capabilities: {pushNotifications: true},
+          pushNotificationStore: new InMemoryPushNotificationStore(),
+          pushNotificationSender: customSender,
+        });
+
+        await handler.sendMessage(
+          buildUserParams({
+            messageId: 'm-custom',
+            configuration: {
+              pushNotificationConfig: {
+                id: 'cfg-custom',
+                url: 'https://93.184.216.34/hook',
+              },
+            },
+          }),
+        );
+
+        expect((await senderCalled.promise).status.state).toBe('completed');
+        expect(customSender.send).toHaveBeenCalledTimes(1);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      });
+
+      it('snapshots push configs and serializes per-task notification batches', async () => {
+        const firstStarted = createDeferred();
+        const releaseFirst = createDeferred();
+        const allowSecond = createDeferred();
+        const secondLoaded = createDeferred();
+        const batch2Done = createDeferred();
+        let loadCount = 0;
+        const fetchedUrls: string[] = [];
+
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+          fetchedUrls.push(
+            typeof input === 'string'
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url,
+          );
+          if (fetchedUrls.length === 1) {
+            firstStarted.resolve();
+            await releaseFirst.promise;
+          } else if (fetchedUrls.length === 3) {
+            batch2Done.resolve();
+          }
+          return new Response(null, {status: 200});
+        });
+
+        const mutableConfigs = [
+          {id: 'cfg-1', url: 'https://webhook.example/one'},
+        ];
+        const store: PushNotificationStore = {
+          save: vi.fn(),
+          load: vi.fn(async () => {
+            if (++loadCount === 2) secondLoaded.resolve();
+            return mutableConfigs;
+          }),
+          delete: vi.fn(),
+        };
+        const handler = buildTestHandler({
+          capabilities: {pushNotifications: true},
+          pushNotificationStore: store,
+          execute: async (ctx, eventBus) => {
+            eventBus.publish({
+              kind: 'task',
+              id: ctx.taskId,
+              contextId: ctx.contextId,
+              status: {state: 'working'},
+            });
+            await allowSecond.promise;
+            eventBus.publish({
+              kind: 'status-update',
+              taskId: ctx.taskId,
+              contextId: ctx.contextId,
+              status: {state: 'completed'},
+              final: true,
+            });
+            eventBus.finished();
+          },
+        });
+
+        const sendPromise = handler.sendMessage(
+          buildUserParams({messageId: 'm-order'}),
+        );
+        await firstStarted.promise;
+
+        mutableConfigs.push({id: 'cfg-2', url: 'https://webhook.example/two'});
+        allowSecond.resolve();
+        await secondLoaded.promise;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+
+        mutableConfigs.push({
+          id: 'cfg-3',
+          url: 'https://webhook.example/three',
+        });
+        expect(fetchedUrls).toEqual(['https://webhook.example/one']);
+
+        releaseFirst.resolve();
+        await Promise.all([sendPromise, batch2Done.promise]);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+
+        expect(fetchedUrls).toEqual([
+          'https://webhook.example/one',
+          'https://webhook.example/one',
+          'https://webhook.example/two',
+        ]);
+      });
     });
   });
 

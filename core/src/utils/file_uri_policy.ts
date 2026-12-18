@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {Content, Part} from '@google/genai';
 import {InputValidationError} from '../errors/input_validation_error.js';
+import {describeValueType} from './error_utils.js';
 import {
   assertSafeGcsBucketName,
   hasControlChar,
@@ -25,6 +27,12 @@ const CAMEL_CASE_KEY_RE = /_([a-z0-9])/g;
 
 const DISALLOWED_FILE_URI_MESSAGE =
   'Caller-supplied fileData.fileUri is not allowed by server policy.';
+const BLOCKED_FILE_URI_TEXT = '[Blocked file URI]';
+const FILE_DATA_FIELDS = ['fileData', 'file_data'] as const;
+const FUNCTION_RESPONSE_FIELDS = [
+  'functionResponse',
+  'function_response',
+] as const;
 
 const ALWAYS_DISALLOWED_USER_PART_FIELDS = new Set([
   'functionCall',
@@ -100,6 +108,33 @@ export interface InboundUserPartsOptions {
 }
 
 /**
+ * Reason why a `Part` or nested `functionResponse.parts` entry was blocked
+ * during `sanitizeContentFileUris`.
+ */
+export type BlockedFileUriReason =
+  | 'malformed_part'
+  | 'disallowed_file_data'
+  | 'malformed_function_response'
+  | 'malformed_function_response_parts'
+  | 'malformed_nested_part'
+  | 'disallowed_nested_file_data';
+
+/**
+ * Options for `sanitizeContentFileUris`.
+ */
+export interface SanitizeContentFileUrisOptions {
+  /**
+   * Policy predicate deciding whether file URIs are allowed. Defaults to
+   * {@link denyAllFileUris}.
+   */
+  readonly policy?: FileUriPolicy;
+  /** Caller context forwarded to `policy` alongside each entry's `mimeType`. */
+  readonly context?: Omit<FileUriPolicyContext, 'mimeType'>;
+  /** Optional callback invoked whenever a part or nested entry is blocked. */
+  readonly onBlocked?: (reason: BlockedFileUriReason) => void;
+}
+
+/**
  * Fail-closed {@link FileUriPolicy} that rejects all caller-supplied file URIs.
  */
 export function denyAllFileUris(
@@ -107,6 +142,22 @@ export function denyAllFileUris(
   _context?: FileUriPolicyContext,
 ): boolean {
   return false;
+}
+
+/**
+ * Validates an optional {@link FileUriPolicy}, defaulting fail-closed to
+ * {@link denyAllFileUris}.
+ */
+export function resolveFileUriPolicy(
+  policy: FileUriPolicy | undefined,
+  label: string,
+): FileUriPolicy {
+  if (policy !== undefined && typeof policy !== 'function') {
+    throw new TypeError(
+      `${label} must be a function, got ${describeValueType(policy)}.`,
+    );
+  }
+  return policy ?? denyAllFileUris;
 }
 
 function normalizeHttpAuthority(
@@ -401,8 +452,9 @@ function collectFromFunctionResponseField(
   }
   const nestedParts = extractValidatedParts(raw, `${fieldName}.parts`);
   for (const nestedPart of nestedParts) {
-    collectFromFileDataField(nestedPart, 'fileData', collected);
-    collectFromFileDataField(nestedPart, 'file_data', collected);
+    for (const fileDataField of FILE_DATA_FIELDS) {
+      collectFromFileDataField(nestedPart, fileDataField, collected);
+    }
   }
 }
 
@@ -430,12 +482,32 @@ export function collectContentFileUris(content: unknown): CollectedFileUri[] {
   const parts = extractValidatedParts(content, 'content.parts');
   const collected: CollectedFileUri[] = [];
   for (const part of parts) {
-    collectFromFileDataField(part, 'fileData', collected);
-    collectFromFileDataField(part, 'file_data', collected);
-    collectFromFunctionResponseField(part, 'functionResponse', collected);
-    collectFromFunctionResponseField(part, 'function_response', collected);
+    for (const fileDataField of FILE_DATA_FIELDS) {
+      collectFromFileDataField(part, fileDataField, collected);
+    }
+    for (const fnResponseField of FUNCTION_RESPONSE_FIELDS) {
+      collectFromFunctionResponseField(part, fnResponseField, collected);
+    }
   }
   return collected;
+}
+
+function buildBasePolicyContext(
+  context?: Omit<FileUriPolicyContext, 'mimeType'>,
+): Omit<FileUriPolicyContext, 'mimeType'> {
+  return {
+    ...(context?.source !== undefined ? {source: context.source} : {}),
+    ...(context?.appName !== undefined ? {appName: context.appName} : {}),
+    ...(context?.userId !== undefined ? {userId: context.userId} : {}),
+    ...(context?.sessionId !== undefined ? {sessionId: context.sessionId} : {}),
+  };
+}
+
+function buildPolicyContext(
+  baseContext: Omit<FileUriPolicyContext, 'mimeType'>,
+  mimeType: string | undefined,
+): FileUriPolicyContext {
+  return mimeType !== undefined ? {...baseContext, mimeType} : {...baseContext};
 }
 
 /**
@@ -468,16 +540,10 @@ export async function assertAllowedContentFileUris(
     return;
   }
 
-  const baseContext: Omit<FileUriPolicyContext, 'mimeType'> = {
-    ...(context?.source !== undefined ? {source: context.source} : {}),
-    ...(context?.appName !== undefined ? {appName: context.appName} : {}),
-    ...(context?.userId !== undefined ? {userId: context.userId} : {}),
-    ...(context?.sessionId !== undefined ? {sessionId: context.sessionId} : {}),
-  };
+  const baseContext = buildBasePolicyContext(context);
 
   for (const {uri, mimeType} of entries) {
-    const policyContext: FileUriPolicyContext =
-      mimeType !== undefined ? {...baseContext, mimeType} : {...baseContext};
+    const policyContext = buildPolicyContext(baseContext, mimeType);
     let allowed: unknown;
     try {
       allowed = await policy(uri, policyContext);
@@ -494,6 +560,204 @@ export async function assertAllowedContentFileUris(
       throw new InputValidationError(DISALLOWED_FILE_URI_MESSAGE);
     }
   }
+}
+
+async function areRecordFileDataFieldsAllowed(
+  record: Record<string, unknown>,
+  policy: FileUriPolicy,
+  baseContext: Omit<FileUriPolicyContext, 'mimeType'>,
+): Promise<boolean> {
+  const entries: CollectedFileUri[] = [];
+  try {
+    for (const field of FILE_DATA_FIELDS) {
+      collectFromFileDataField(record, field, entries);
+    }
+  } catch {
+    return false;
+  }
+
+  for (const {uri, mimeType} of entries) {
+    const policyContext = buildPolicyContext(baseContext, mimeType);
+    try {
+      if ((await policy(uri, policyContext)) !== true) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+type SanitizedFunctionResponseResult =
+  | {readonly malformed: true}
+  | {
+      readonly malformed: false;
+      readonly modified: boolean;
+      readonly blockedCount: number;
+      readonly value: Record<string, unknown>;
+    };
+
+async function sanitizeFunctionResponseField(
+  rawFnResponse: unknown,
+  policy: FileUriPolicy,
+  baseContext: Omit<FileUriPolicyContext, 'mimeType'>,
+  onBlocked?: (reason: BlockedFileUriReason) => void,
+): Promise<SanitizedFunctionResponseResult> {
+  if (!isPlainRecord(rawFnResponse)) {
+    onBlocked?.('malformed_function_response');
+    return {malformed: true};
+  }
+  const rawParts = Object.hasOwn(rawFnResponse, 'parts')
+    ? rawFnResponse['parts']
+    : undefined;
+  if (rawParts === undefined || rawParts === null) {
+    return {
+      malformed: false,
+      modified: false,
+      blockedCount: 0,
+      value: rawFnResponse,
+    };
+  }
+  if (!Array.isArray(rawParts)) {
+    onBlocked?.('malformed_function_response_parts');
+    const {parts: _omitted, ...rest} = rawFnResponse;
+    return {malformed: false, modified: true, blockedCount: 1, value: rest};
+  }
+
+  const keptParts: Record<string, unknown>[] = [];
+  let blockedCount = 0;
+  for (let i = 0; i < rawParts.length; i++) {
+    const nestedPart: unknown = rawParts[i];
+    if (!isPlainRecord(nestedPart)) {
+      blockedCount++;
+      onBlocked?.('malformed_nested_part');
+      continue;
+    }
+    if (await areRecordFileDataFieldsAllowed(nestedPart, policy, baseContext)) {
+      keptParts.push(nestedPart);
+    } else {
+      blockedCount++;
+      onBlocked?.('disallowed_nested_file_data');
+    }
+  }
+
+  if (blockedCount === 0) {
+    return {
+      malformed: false,
+      modified: false,
+      blockedCount: 0,
+      value: rawFnResponse,
+    };
+  }
+
+  const {parts: _omitted, ...rest} = rawFnResponse;
+  return {
+    malformed: false,
+    modified: true,
+    blockedCount,
+    value: keptParts.length > 0 ? {...rest, parts: keptParts} : rest,
+  };
+}
+
+/**
+ * Enforces a {@link FileUriPolicy} across `content.parts` without mutating the
+ * input `Content` object.
+ *
+ * Replaces disallowed or malformed top-level `fileData` parts with
+ * `{text: '[Blocked file URI]'}`, and strips disallowed or malformed nested
+ * `functionResponse.parts` entries while appending one sibling
+ * `{text: '[Blocked file URI]'}` part per blocked entry.
+ *
+ * @param content `Content` payload to sanitize.
+ * @param options Sanitization options.
+ * @returns The original `content` reference when nothing was blocked, or a new
+ *     `Content` object with sanitized `parts`.
+ * @throws {TypeError} If `options.policy` is provided and is not a function.
+ */
+export async function sanitizeContentFileUris(
+  content: Content,
+  options: SanitizeContentFileUrisOptions = {},
+): Promise<Content> {
+  const policy = resolveFileUriPolicy(
+    options.policy,
+    'sanitizeContentFileUris policy',
+  );
+  if (!content.parts?.length) {
+    return content;
+  }
+
+  const baseContext = buildBasePolicyContext(options.context);
+  const onBlocked = options.onBlocked;
+  const sanitizedParts: Part[] = [];
+  let modified = false;
+
+  for (let i = 0; i < content.parts.length; i++) {
+    const part = content.parts[i];
+    const rawPart: unknown = part;
+    if (!isPlainRecord(rawPart)) {
+      modified = true;
+      onBlocked?.('malformed_part');
+      sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+      continue;
+    }
+
+    if (!(await areRecordFileDataFieldsAllowed(rawPart, policy, baseContext))) {
+      modified = true;
+      onBlocked?.('disallowed_file_data');
+      sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+      continue;
+    }
+
+    let updatedPart: Part = part;
+    let partMalformed = false;
+    let blockedNestedCount = 0;
+
+    for (const field of FUNCTION_RESPONSE_FIELDS) {
+      if (!Object.hasOwn(rawPart, field)) {
+        continue;
+      }
+      const rawFnResponse = rawPart[field];
+      if (rawFnResponse === undefined || rawFnResponse === null) {
+        continue;
+      }
+      const result = await sanitizeFunctionResponseField(
+        rawFnResponse,
+        policy,
+        baseContext,
+        onBlocked,
+      );
+      if (result.malformed) {
+        partMalformed = true;
+        break;
+      }
+      if (result.modified) {
+        updatedPart = {...updatedPart, [field]: result.value};
+        blockedNestedCount += result.blockedCount;
+        modified = true;
+      }
+    }
+
+    if (partMalformed) {
+      modified = true;
+      sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+      continue;
+    }
+
+    sanitizedParts.push(updatedPart);
+    for (let j = 0; j < blockedNestedCount; j++) {
+      sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+    }
+  }
+
+  if (!modified) {
+    return content;
+  }
+
+  return {
+    ...content,
+    parts: sanitizedParts,
+  };
 }
 
 /**

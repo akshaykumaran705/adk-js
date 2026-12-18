@@ -21,7 +21,13 @@ import {
   type CollectedFileUri,
   type InboundUserPartsOptions,
 } from '@google/adk/internal';
+import type {Content} from '@google/genai';
 import {describe, expect, expectTypeOf, it, vi} from 'vitest';
+import {
+  resolveFileUriPolicy,
+  sanitizeContentFileUris,
+  type BlockedFileUriReason,
+} from '../../src/utils/file_uri_policy.js';
 
 const CREDENTIAL_USER = 'alice';
 const CREDENTIAL_TOKEN = 'example-secret-token';
@@ -55,6 +61,8 @@ describe('FileUriPolicy barrel exports', () => {
     expect(Object.hasOwn(adkPublic, 'assertAllowedInboundUserParts')).toBe(
       false,
     );
+    expect(Object.hasOwn(adkPublic, 'sanitizeContentFileUris')).toBe(false);
+    expect(Object.hasOwn(adkPublic, 'resolveFileUriPolicy')).toBe(false);
   });
 
   it('exports internal content validators from @google/adk/internal', () => {
@@ -65,6 +73,8 @@ describe('FileUriPolicy barrel exports', () => {
     expect(adkInternal.assertAllowedInboundUserParts).toBe(
       assertAllowedInboundUserParts,
     );
+    expect(Object.hasOwn(adkInternal, 'sanitizeContentFileUris')).toBe(false);
+    expect(Object.hasOwn(adkInternal, 'resolveFileUriPolicy')).toBe(false);
   });
 
   it('satisfies the FileUriPolicy contract synchronously', () => {
@@ -1063,5 +1073,326 @@ describe('shared content shape validation', () => {
     );
     expect(collectContentFileUris(parsed)).toEqual([]);
     expect(() => assertAllowedInboundUserParts(parsed)).not.toThrow();
+  });
+});
+
+describe('resolveFileUriPolicy', () => {
+  it('defaults to denyAllFileUris, preserves valid functions, and throws TypeError on non-functions', () => {
+    const customPolicy: FileUriPolicy = () => true;
+
+    expect(resolveFileUriPolicy(undefined, 'test policy')).toBe(
+      denyAllFileUris,
+    );
+    expect(resolveFileUriPolicy(customPolicy, 'test policy')).toBe(
+      customPolicy,
+    );
+    for (const invalid of [null, 'allow', 123, {}]) {
+      expect(() =>
+        resolveFileUriPolicy(
+          // Testing runtime guard against untyped JavaScript callers.
+          invalid as unknown as FileUriPolicy,
+          'test policy',
+        ),
+      ).toThrow(TypeError);
+    }
+  });
+});
+
+describe('sanitizeContentFileUris', () => {
+  it('returns the original content when parts are absent or empty, and rejects non-function policies', async () => {
+    const emptyPartsContent: Content = {role: 'user', parts: []};
+    const noPartsContent: Content = {role: 'user'};
+
+    await expect(sanitizeContentFileUris(emptyPartsContent)).resolves.toBe(
+      emptyPartsContent,
+    );
+    await expect(sanitizeContentFileUris(noPartsContent)).resolves.toBe(
+      noPartsContent,
+    );
+    for (const invalid of [null, 'allow']) {
+      await expect(
+        sanitizeContentFileUris(emptyPartsContent, {
+          // Testing runtime guard against untyped JavaScript callers.
+          policy: invalid as unknown as FileUriPolicy,
+        }),
+      ).rejects.toThrow(TypeError);
+    }
+  });
+
+  it('blocks top-level fileData and file_data by default with distinct placeholder objects without mutating input', async () => {
+    const reasons: BlockedFileUriReason[] = [];
+    const original: Content = {
+      role: 'model',
+      parts: [
+        {text: 'before'},
+        {
+          fileData: {
+            fileUri: 'gs://private-bucket/a.pdf',
+            mimeType: 'application/pdf',
+          },
+        },
+        {
+          file_data: {
+            file_uri: 'gs://private-bucket/b.txt',
+            mime_type: 'text/plain',
+          },
+        } as unknown as Record<string, unknown>,
+      ],
+    };
+    const snapshot = structuredClone(original);
+
+    const result = await sanitizeContentFileUris(original, {
+      onBlocked: (reason) => reasons.push(reason),
+    });
+
+    expect(original).toEqual(snapshot);
+    expect(result).not.toBe(original);
+    expect(result.parts).toEqual([
+      {text: 'before'},
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+    ]);
+    expect(result.parts?.[1]).not.toBe(result.parts?.[2]);
+    expect(reasons).toEqual(['disallowed_file_data', 'disallowed_file_data']);
+  });
+
+  it('fails closed on malformed entries without calling policy, and on throwing, rejecting, or non-boolean policy results', async () => {
+    const policy = vi.fn<FileUriPolicy>(() => true);
+    const reasons: BlockedFileUriReason[] = [];
+    const protoFileData = Object.create({
+      fileUri: 'gs://public-bucket/from-proto.txt',
+    }) as Record<string, unknown>;
+    const malformedContent = {
+      role: 'model',
+      parts: [
+        new Date(),
+        {fileData: protoFileData},
+        {fileData: {fileUri: 'gs://public-bucket/ok.txt', file_uri: '   '}},
+        {
+          fileData: {
+            fileUri: 'gs://public-bucket/ok.txt',
+            mimeType: 'text/plain',
+            mime_type: 'application/pdf',
+          },
+        },
+      ],
+    } as unknown as Content;
+
+    const blockedMalformed = await sanitizeContentFileUris(malformedContent, {
+      policy,
+      onBlocked: (reason) => reasons.push(reason),
+    });
+    expect(policy).not.toHaveBeenCalled();
+    expect(blockedMalformed.parts).toEqual([
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+    ]);
+    expect(reasons).toEqual([
+      'malformed_part',
+      'disallowed_file_data',
+      'disallowed_file_data',
+      'disallowed_file_data',
+    ]);
+
+    const validContent: Content = {
+      role: 'model',
+      parts: [{fileData: {fileUri: 'gs://allowed/a.txt'}}],
+    };
+    const syncThrowResult = await sanitizeContentFileUris(validContent, {
+      policy: () => {
+        throw new Error('sync policy error');
+      },
+    });
+    const asyncRejectResult = await sanitizeContentFileUris(validContent, {
+      policy: async () => {
+        throw new Error('async policy error');
+      },
+    });
+    const nonBoolResult = await sanitizeContentFileUris(validContent, {
+      // Testing runtime fail-closed behavior for untyped policy returns.
+      policy: (() => 'yes') as unknown as FileUriPolicy,
+    });
+    expect(syncThrowResult.parts).toEqual([{text: '[Blocked file URI]'}]);
+    expect(asyncRejectResult.parts).toEqual([{text: '[Blocked file URI]'}]);
+    expect(nonBoolResult.parts).toEqual([{text: '[Blocked file URI]'}]);
+  });
+
+  it('allows matching URIs, returns the original content reference, and forwards normalized context', async () => {
+    const seenContexts: unknown[] = [];
+    const onBlocked = vi.fn();
+    const prefixPolicy = allowFileUriPrefixes(['gs://public-bucket/']);
+    const contextWithExtraMime: FileUriPolicyContext = {
+      source: 'a2a',
+      appName: 'my-app',
+      userId: 'user-1',
+      sessionId: 'sess-1',
+      mimeType: 'text/plain',
+    };
+    const content = {
+      role: 'model',
+      parts: [
+        {
+          fileData: {
+            fileUri: 'gs://public-bucket/doc.txt',
+            mimeType: 'application/pdf',
+          },
+        },
+        {
+          fileData: {
+            fileUri: 'gs://public-bucket/doc2.txt',
+            mimeType: null,
+            mime_type: 'text/plain',
+          },
+        },
+        {
+          fileData: {
+            fileUri: 'gs://public-bucket/doc3.txt',
+            mimeType: '   ',
+          },
+        },
+      ],
+    } as unknown as Content;
+
+    const result = await sanitizeContentFileUris(content, {
+      policy: async (uri, context) => {
+        seenContexts.push({uri, context});
+        return prefixPolicy(uri, context);
+      },
+      context: contextWithExtraMime,
+      onBlocked,
+    });
+
+    expect(result).toBe(content);
+    expect(onBlocked).not.toHaveBeenCalled();
+    expect(seenContexts).toEqual([
+      {
+        uri: 'gs://public-bucket/doc.txt',
+        context: {
+          source: 'a2a',
+          appName: 'my-app',
+          userId: 'user-1',
+          sessionId: 'sess-1',
+          mimeType: 'application/pdf',
+        },
+      },
+      {
+        uri: 'gs://public-bucket/doc2.txt',
+        context: {
+          source: 'a2a',
+          appName: 'my-app',
+          userId: 'user-1',
+          sessionId: 'sess-1',
+          mimeType: 'text/plain',
+        },
+      },
+      {
+        uri: 'gs://public-bucket/doc3.txt',
+        context: {
+          source: 'a2a',
+          appName: 'my-app',
+          userId: 'user-1',
+          sessionId: 'sess-1',
+        },
+      },
+    ]);
+  });
+
+  it('sanitizes nested functionResponse parts without mutating input and preserves allowed or nullish payloads', async () => {
+    const policy = allowFileUriPrefixes(['gs://public-bucket/']);
+    const unchangedContent = {
+      role: 'model',
+      parts: [
+        {functionResponse: {name: 'noParts', response: {ok: true}}},
+        {functionResponse: {name: 'nullParts', response: {}, parts: null}},
+      ],
+    } as unknown as Content;
+    await expect(
+      sanitizeContentFileUris(unchangedContent, {policy}),
+    ).resolves.toBe(unchangedContent);
+
+    const reasons: BlockedFileUriReason[] = [];
+    const mixedContent = {
+      role: 'model',
+      parts: [
+        {
+          functionResponse: {
+            name: 'fetchFiles',
+            response: {ok: true},
+            parts: [
+              {inlineData: {data: 'aGk=', mimeType: 'text/plain'}},
+              {
+                fileData: {
+                  fileUri: 'gs://public-bucket/allowed.txt',
+                  mimeType: 'text/plain',
+                },
+              },
+              {
+                fileData: {
+                  fileUri: 'gs://private-bucket/blocked.txt',
+                  mimeType: 'text/plain',
+                },
+              },
+              null,
+            ],
+          },
+        },
+        {
+          function_response: {
+            name: 'allBlocked',
+            response: {ok: true},
+            parts: [{file_data: {file_uri: 'https://evil.example/a.txt'}}],
+          },
+        },
+        {functionResponse: 'not-a-record'},
+        {
+          functionResponse: {
+            name: 'badParts',
+            response: {},
+            parts: 'not-an-array',
+          },
+        },
+      ],
+    } as unknown as Content;
+    const snapshot = structuredClone(mixedContent);
+
+    const sanitized = await sanitizeContentFileUris(mixedContent, {
+      policy,
+      onBlocked: (reason) => reasons.push(reason),
+    });
+
+    expect(mixedContent).toEqual(snapshot);
+    expect(sanitized.parts).toEqual([
+      {
+        functionResponse: {
+          name: 'fetchFiles',
+          response: {ok: true},
+          parts: [
+            {inlineData: {data: 'aGk=', mimeType: 'text/plain'}},
+            {
+              fileData: {
+                fileUri: 'gs://public-bucket/allowed.txt',
+                mimeType: 'text/plain',
+              },
+            },
+          ],
+        },
+      },
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+      {function_response: {name: 'allBlocked', response: {ok: true}}},
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+      {functionResponse: {name: 'badParts', response: {}}},
+      {text: '[Blocked file URI]'},
+    ]);
+    expect(reasons).toEqual([
+      'disallowed_nested_file_data',
+      'malformed_nested_part',
+      'disallowed_nested_file_data',
+      'malformed_function_response',
+      'malformed_function_response_parts',
+    ]);
   });
 });
