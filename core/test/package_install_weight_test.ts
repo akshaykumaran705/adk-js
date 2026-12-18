@@ -64,14 +64,23 @@ const OPTIONAL_SUBSYSTEM_PEERS = [
   'express',
 ];
 
+/**
+ * Lightweight OpenTelemetry API packages declared as non-optional peers so
+ * npm 7+ hoists a single global singleton registry shared with the host app.
+ */
+const REQUIRED_SINGLETON_PEERS = new Set([
+  '@opentelemetry/api',
+  '@opentelemetry/api-logs',
+]);
+const optionalPeers = Object.keys(pkg.peerDependencies).filter(
+  (peer) => !REQUIRED_SINGLETON_PEERS.has(peer),
+);
+
 describe('core/package.json install weight', () => {
-  it.each(Object.keys(pkg.peerDependencies))(
-    'declares the peer dependency %s optional',
-    (peer) => {
-      // Without this, npm 7+ downloads the peer for every consumer.
-      expect(pkg.peerDependenciesMeta?.[peer]?.optional).toBe(true);
-    },
-  );
+  it.each(optionalPeers)('declares the peer dependency %s optional', (peer) => {
+    // Without this, npm 7+ downloads the peer for every consumer.
+    expect(pkg.peerDependenciesMeta?.[peer]?.optional).toBe(true);
+  });
 
   it.each(OPTIONAL_SUBSYSTEM_PEERS)(
     '%s is an optional peer, not a hard dependency',
@@ -101,7 +110,7 @@ describe('core/package.json install weight', () => {
 
   it('has no peerDependenciesMeta entry without a matching peer', () => {
     expect(Object.keys(pkg.peerDependenciesMeta ?? {}).sort()).toEqual(
-      Object.keys(pkg.peerDependencies).sort(),
+      [...optionalPeers].sort(),
     );
   });
 
