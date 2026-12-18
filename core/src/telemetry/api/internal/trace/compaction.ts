@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Attributes, Span} from '@opentelemetry/api';
+import type {Attributes, Context, HrTime, Span} from '@opentelemetry/api';
 
 import {
   getCompactionEndTimestamp,
@@ -20,22 +20,33 @@ import {getTracer} from './tracer.js';
 export interface StartCompactionSpanParams {
   readonly sessionId: string;
   readonly trigger: string;
+  /** Parent context for resolving the span's parent span. */
+  readonly parentContext: Context;
+  /** Explicit monotonic start timestamp for the span. */
+  readonly startTime: HrTime;
 }
 
-/** Starts a `compact_events {trigger}` span under the active context. */
+/** Starts a `compact_events {trigger}` span under `parentContext`. */
 export function startCompactionSpan({
   sessionId,
   trigger,
+  parentContext,
+  startTime,
 }: StartCompactionSpanParams): Span {
   const triggerName = toSnakeCaseName(trigger);
-  return getTracer().startSpan(`compact_events ${triggerName}`, {
-    attributes: {
-      [GenAiAttr.SYSTEM]: guessGeminiSystemName(),
-      [GenAiAttr.OPERATION_NAME]: 'compact_events',
-      [GenAiAttr.CONVERSATION_ID]: sessionId,
-      [GenAiAttr.COMPACTION_TRIGGER]: triggerName,
+  return getTracer().startSpan(
+    `compact_events ${triggerName}`,
+    {
+      startTime,
+      attributes: {
+        [GenAiAttr.SYSTEM]: guessGeminiSystemName(),
+        [GenAiAttr.OPERATION_NAME]: 'compact_events',
+        [GenAiAttr.CONVERSATION_ID]: sessionId,
+        [GenAiAttr.COMPACTION_TRIGGER]: triggerName,
+      },
     },
-  });
+    parentContext,
+  );
 }
 
 /**

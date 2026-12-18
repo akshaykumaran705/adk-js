@@ -5,7 +5,7 @@
  */
 
 import {GroundingChunk, GroundingMetadata} from '@google/genai';
-import type {Attributes, Span} from '@opentelemetry/api';
+import type {Attributes, Context, HrTime, Span} from '@opentelemetry/api';
 
 import type {LlmRequest} from '../../../../models/llm_request.js';
 import type {LlmResponse} from '../../../../models/llm_response.js';
@@ -29,17 +29,24 @@ export interface StartInferenceSpanParams {
   readonly llmRequest: LlmRequest;
   /** Attributes the span shares with the call's log record. */
   readonly commonAttributes: Attributes;
+  /** Parent context for resolving the span's parent span. */
+  readonly parentContext: Context;
+  /** Explicit monotonic start timestamp for the span. */
+  readonly startTime: HrTime;
 }
 
-/** Starts a `generate_content {model}` span under the active context. */
+/** Starts a `generate_content {model}` span under `parentContext`. */
 export function startInferenceSpan({
   llmRequest,
   commonAttributes,
+  parentContext,
+  startTime,
 }: StartInferenceSpanParams): Span {
   const config = llmRequest.config;
   return getTracer().startSpan(
     `generate_content ${llmRequest.model ?? ''}`.trim(),
     {
+      startTime,
       attributes: {
         [GenAiAttr.OPERATION_NAME]: 'generate_content',
         [GenAiAttr.REQUEST_MODEL]: llmRequest.model ?? '',
@@ -52,6 +59,7 @@ export function startInferenceSpan({
         ...commonAttributes,
       },
     },
+    parentContext,
   );
 }
 

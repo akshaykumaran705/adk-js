@@ -5,10 +5,10 @@
  */
 
 import {
-  context,
   createContextKey,
   trace,
   type Context,
+  type HrTime,
   type Span,
 } from '@opentelemetry/api';
 
@@ -26,7 +26,9 @@ export interface StartWorkflowSpanParams {
   readonly workflowName: string;
   readonly sessionId: string;
   readonly nested: boolean;
-  readonly parentContext?: Context;
+  readonly parentContext: Context;
+  /** Explicit monotonic start timestamp for the span. */
+  readonly startTime: HrTime;
 }
 
 /**
@@ -61,12 +63,14 @@ export function startWorkflowSpan({
   workflowName,
   sessionId,
   nested,
-  parentContext = context.active(),
+  parentContext,
+  startTime,
 }: StartWorkflowSpanParams): Span {
   const supportId = getSupportId(parentContext, nested);
   return getTracer().startSpan(
     workflowName ? `invoke_workflow ${workflowName}` : 'invoke_workflow',
     {
+      startTime,
       attributes: {
         [GenAiAttr.OPERATION_NAME]: 'invoke_workflow',
         [GenAiAttr.CONVERSATION_ID]: sessionId,

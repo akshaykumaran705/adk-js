@@ -85,6 +85,11 @@ import {
 } from './internal/metrics/workflow.js';
 import {buildAgentInvocationAttributes} from './internal/trace/agent.js';
 import {
+  enterTraceClock,
+  nowHrTime,
+  type TraceClock,
+} from './internal/trace/clock.js';
+import {
   buildCompactionResultAttributes,
   startCompactionSpan,
 } from './internal/trace/compaction.js';
@@ -178,18 +183,24 @@ function startWorkflowScope({
 }): SyncStartedScope & StartedScope {
   const startMillis = nowMillis();
   const parentContext = context.active();
+  const {
+    clock,
+    context: clockContext,
+    startTime,
+  } = enterTraceClock(parentContext);
   const {frame, context: frameContext} = openWorkflowFrame({
     workflowName,
     config: resolveTelemetryConfig(telemetry),
     entrypoint,
-    parentContext,
+    parentContext: clockContext,
   });
   const nested = frame.parent !== undefined;
   const span = startWorkflowSpan({
     workflowName,
     sessionId,
     nested,
-    parentContext,
+    parentContext: clockContext,
+    startTime,
   });
   const ctx = trace.setSpan(frameContext, span);
   let ended = false;
@@ -206,7 +217,7 @@ function startWorkflowScope({
         errorType = resolveErrorType(error);
         setSpanError(span, error);
       }
-      span.end();
+      span.end(clock.now());
       recordWorkflowDuration({
         workflowName,
         durationSeconds: elapsedSeconds(startMillis),
@@ -276,10 +287,16 @@ export function recordAgentInvocation<T>(
       invocationContext.runConfig?.telemetry,
     );
     const parentContext = context.active();
-    const {frame, context: frameContext} = openAgentFrame(parentContext);
+    const {
+      clock,
+      context: clockContext,
+      startTime,
+    } = enterTraceClock(parentContext);
+    const {frame, context: frameContext} = openAgentFrame(clockContext);
     const span = getTracer().startSpan(
       `invoke_agent ${agent.name}`,
       {
+        startTime,
         attributes: buildAgentInvocationAttributes({
           agent,
           // Read defensively: telemetry must not fail a run whose context was
@@ -287,7 +304,7 @@ export function recordAgentInvocation<T>(
           sessionId: invocationContext.session?.id,
         }),
       },
-      parentContext,
+      clockContext,
     );
     const ctx = trace.setSpan(frameContext, span);
     let ended = false;
@@ -303,7 +320,7 @@ export function recordAgentInvocation<T>(
           errorType = resolveErrorType(error);
           setSpanError(span, error);
         }
-        span.end();
+        span.end(clock.now());
         recordAgentDuration({
           agentName: agent.name,
           durationSeconds: elapsedSeconds(startMillis),
@@ -346,7 +363,13 @@ function startInference({
   modelResponseEvent,
 }: RecordInferenceParams): Inference {
   const config = resolveTelemetryConfig(invocationContext.runConfig?.telemetry);
-  const accumulators = captureAccumulators(context.active());
+  const parentContext = context.active();
+  const accumulators = captureAccumulators(parentContext);
+  const {
+    clock,
+    context: clockContext,
+    startTime,
+  } = enterTraceClock(parentContext);
   const agentName = invocationContext.agent?.name;
   const commonAttributes: Attributes = {
     ...(agentName ? {[GenAiAttr.AGENT_NAME]: agentName} : {}),
@@ -355,7 +378,12 @@ function startInference({
     [GcpAttr.INVOCATION_ID]: invocationContext.invocationId,
     [GenAiAttr.PROVIDER_NAME]: resolveProviderName(llmRequest.model),
   };
-  const span = startInferenceSpan({llmRequest, commonAttributes});
+  const span = startInferenceSpan({
+    llmRequest,
+    commonAttributes,
+    parentContext: clockContext,
+    startTime,
+  });
   notifyInferenceStart();
   const requestDetails = buildRequestOperationDetails(llmRequest);
   const outputMessages: AnyValueMap[] = [];
@@ -390,11 +418,11 @@ function startInference({
       ...(captureContent ? details : withoutContent(details)),
     });
     setInferenceOperationDetails(span, details, config);
-    span.end();
+    span.end(clock.now());
   };
 
   return {
-    context: trace.setSpan(context.active(), span),
+    context: trace.setSpan(clockContext, span),
     record(llmResponse: LlmResponse): void {
       newestUsage = llmResponse.usageMetadata ?? newestUsage;
       newestCacheCreation =
@@ -493,15 +521,21 @@ export async function recordSendData<T>(
   params: RecordSendDataParams,
   fn: () => Promise<T>,
 ): Promise<T> {
-  return getTracer().startActiveSpan('send_data', async (span) => {
-    try {
-      const result = await fn();
-      setSendDataAttributes(span, params);
-      return result;
-    } finally {
-      span.end();
-    }
-  });
+  const {clock, context: clockContext, startTime} = enterTraceClock();
+  return getTracer().startActiveSpan(
+    'send_data',
+    {startTime},
+    clockContext,
+    async (span) => {
+      try {
+        const result = await fn();
+        setSendDataAttributes(span, params);
+        return result;
+      } finally {
+        span.end(clock.now());
+      }
+    },
+  );
 }
 
 const TOOL_SCOPE_KEY = createContextKey('adk_tool_scope');
@@ -554,12 +588,18 @@ export async function recordToolExecution<T>(
 ): Promise<T> {
   const startMillis = nowMillis();
   const config = resolveTelemetryConfig(invocationContext.runConfig?.telemetry);
-  const accumulators = captureAccumulators(context.active());
+  const parentContext = context.active();
+  const accumulators = captureAccumulators(parentContext);
+  const {
+    clock,
+    context: clockContext,
+    startTime,
+  } = enterTraceClock(parentContext);
   const toolScope: ToolScopeState = {skill: undefined};
   return getTracer().startActiveSpan(
     `execute_tool ${tool.name}`,
-    {},
-    context.active().setValue(TOOL_SCOPE_KEY, toolScope),
+    {startTime},
+    clockContext.setValue(TOOL_SCOPE_KEY, toolScope),
     async (span) => {
       let outcome: ToolCallOutcome = {kind: 'response'};
       try {
@@ -622,7 +662,7 @@ export async function recordToolExecution<T>(
             });
           }
         }
-        span.end();
+        span.end(clock.now());
         accumulators.addToolCall();
         recordToolDuration({
           agentName: agentName ?? '',
@@ -721,11 +761,13 @@ export interface RecordMergedToolCallsParams {
 export function recordMergedToolCalls({
   responseEventId,
 }: RecordMergedToolCallsParams): void {
+  const timestamp = nowHrTime();
   getTracer()
     .startSpan('execute_tool (merged)', {
+      startTime: timestamp,
       attributes: buildMergedToolCallsAttributes(responseEventId),
     })
-    .end();
+    .end(timestamp);
 }
 
 /**
@@ -754,11 +796,17 @@ const PASS_THROUGH_SCOPE: SyncStartedScope = Object.freeze({
   end(): void {},
 });
 
-function startSyncScope(
-  span: Span,
-  ctx: Context,
-  onSuccess?: () => void,
-): SyncStartedScope {
+function startSyncScope({
+  span,
+  ctx,
+  clock,
+  onSuccess,
+}: {
+  readonly span: Span;
+  readonly ctx: Context;
+  readonly clock: TraceClock;
+  readonly onSuccess?: () => void;
+}): SyncStartedScope {
   let ended = false;
   return {
     run: (fn) => context.with(ctx, fn),
@@ -772,7 +820,7 @@ function startSyncScope(
       } else {
         setSpanError(span, error);
       }
-      span.end();
+      span.end(clock.now());
     },
   };
 }
@@ -844,12 +892,21 @@ export function recordNodeInvocation({
   if (hasOwnInvocationSpan(node)) {
     return PASS_THROUGH_NODE_SCOPE;
   }
-  const span = startNodeSpan({nodeName, sessionId});
+  const {clock, context: clockContext, startTime} = enterTraceClock();
+  const span = startNodeSpan({
+    nodeName,
+    sessionId,
+    parentContext: clockContext,
+    startTime,
+  });
   const eventIds: string[] = [];
   return {
-    ...startSyncScope(span, trace.setSpan(context.active(), span), () =>
-      setAssociatedEventIds(span, eventIds),
-    ),
+    ...startSyncScope({
+      span,
+      ctx: trace.setSpan(clockContext, span),
+      clock,
+      onSuccess: () => setAssociatedEventIds(span, eventIds),
+    }),
     recordEvent(event: Event): void {
       eventIds.push(event.id);
     },
@@ -872,9 +929,20 @@ export async function recordCompaction<T>(
 ): Promise<T> {
   const {session} = invocationContext;
   const eventsBefore = [...session.events];
-  const accumulators = captureAccumulators(context.active());
-  const span = startCompactionSpan({sessionId: session.id, trigger});
-  return context.with(trace.setSpan(context.active(), span), async () => {
+  const parentContext = context.active();
+  const accumulators = captureAccumulators(parentContext);
+  const {
+    clock,
+    context: clockContext,
+    startTime,
+  } = enterTraceClock(parentContext);
+  const span = startCompactionSpan({
+    sessionId: session.id,
+    trigger,
+    parentContext: clockContext,
+    startTime,
+  });
+  return context.with(trace.setSpan(clockContext, span), async () => {
     try {
       const result = await fn();
       const attributes = buildCompactionResultAttributes(
@@ -890,7 +958,7 @@ export async function recordCompaction<T>(
       setSpanError(span, error);
       throw error;
     } finally {
-      span.end();
+      span.end(clock.now());
     }
   });
 }
@@ -902,27 +970,36 @@ export async function recordCompaction<T>(
 export async function recordContextCaching(
   fn: () => Promise<CacheMetadata | undefined>,
 ): Promise<CacheMetadata | undefined> {
-  return getTracer().startActiveSpan('handle_context_caching', async (span) => {
-    try {
-      const cacheMetadata = await fn();
-      if (cacheMetadata) {
-        if (cacheMetadata.cacheName) {
-          span.setAttributes({
-            [ContextCacheAttr.CACHE_ACTION]: 'active_cache',
-            [ContextCacheAttr.CACHE_NAME]: cacheMetadata.cacheName,
-          });
-        } else {
-          span.setAttribute(ContextCacheAttr.CACHE_ACTION, 'fingerprint_only');
+  const {clock, context: clockContext, startTime} = enterTraceClock();
+  return getTracer().startActiveSpan(
+    'handle_context_caching',
+    {startTime},
+    clockContext,
+    async (span) => {
+      try {
+        const cacheMetadata = await fn();
+        if (cacheMetadata) {
+          if (cacheMetadata.cacheName) {
+            span.setAttributes({
+              [ContextCacheAttr.CACHE_ACTION]: 'active_cache',
+              [ContextCacheAttr.CACHE_NAME]: cacheMetadata.cacheName,
+            });
+          } else {
+            span.setAttribute(
+              ContextCacheAttr.CACHE_ACTION,
+              'fingerprint_only',
+            );
+          }
         }
+        return cacheMetadata;
+      } catch (error: unknown) {
+        setSpanError(span, error);
+        throw error;
+      } finally {
+        span.end(clock.now());
       }
-      return cacheMetadata;
-    } catch (error: unknown) {
-      setSpanError(span, error);
-      throw error;
-    } finally {
-      span.end();
-    }
-  });
+    },
+  );
 }
 
 /** Parameters for recording a `create_cache` span with {@link recordCacheCreation}. */
@@ -943,15 +1020,18 @@ export async function recordCacheCreation(
   {cacheContentsCount, model, ttlSeconds}: RecordCacheCreationParams,
   fn: () => Promise<CacheMetadata | undefined>,
 ): Promise<CacheMetadata | undefined> {
+  const {clock, context: clockContext, startTime} = enterTraceClock();
   return getTracer().startActiveSpan(
     'create_cache',
     {
+      startTime,
       attributes: {
         [ContextCacheAttr.CACHE_CONTENTS_COUNT]: cacheContentsCount,
         [ContextCacheAttr.MODEL]: model,
         [ContextCacheAttr.TTL_SECONDS]: ttlSeconds,
       },
     },
+    clockContext,
     async (span) => {
       try {
         const cacheMetadata = await fn();
@@ -966,7 +1046,7 @@ export async function recordCacheCreation(
         setSpanError(span, error);
         throw error;
       } finally {
-        span.end();
+        span.end(clock.now());
       }
     },
   );

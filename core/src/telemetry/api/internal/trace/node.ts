@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Span} from '@opentelemetry/api';
+import type {Context, HrTime, Span} from '@opentelemetry/api';
 
 import type {BaseNode} from '../../../../workflow/base_node.js';
 import {GcpAttr, GenAiAttr} from '../common/attributes.js';
@@ -36,19 +36,30 @@ export function hasOwnInvocationSpan(node: BaseNode): boolean {
 export interface StartNodeSpanParams {
   readonly nodeName: string;
   readonly sessionId: string;
+  /** Parent context for resolving the span's parent span. */
+  readonly parentContext: Context;
+  /** Explicit monotonic start timestamp for the span. */
+  readonly startTime: HrTime;
 }
 
-/** Starts an `invoke_node {nodeName}` span under the active context. */
+/** Starts an `invoke_node {nodeName}` span under `parentContext`. */
 export function startNodeSpan({
   nodeName,
   sessionId,
+  parentContext,
+  startTime,
 }: StartNodeSpanParams): Span {
-  return getTracer().startSpan(`invoke_node ${nodeName}`, {
-    attributes: {
-      [GenAiAttr.OPERATION_NAME]: 'invoke_node',
-      [GenAiAttr.CONVERSATION_ID]: sessionId,
+  return getTracer().startSpan(
+    `invoke_node ${nodeName}`,
+    {
+      startTime,
+      attributes: {
+        [GenAiAttr.OPERATION_NAME]: 'invoke_node',
+        [GenAiAttr.CONVERSATION_ID]: sessionId,
+      },
     },
-  });
+    parentContext,
+  );
 }
 
 /** Records the ids of the events a node emitted on its span, if it emitted any. */

@@ -68,8 +68,10 @@ import {
   LlmAgent,
   LlmRequest,
   LlmResponse,
+  ParallelAgent,
   PluginManager,
   runWithAgentEngineContext,
+  SequentialAgent,
   type TelemetryConfig,
   ToolErrorType,
   ToolExecutionError,
@@ -103,6 +105,7 @@ import {
   resolveErrorType,
 } from '../../src/telemetry/api/internal/common/error.js';
 import {buildRequestOperationDetails} from '../../src/telemetry/api/internal/common/genai_messages.js';
+import {compareHrTime} from '../../src/telemetry/api/internal/trace/clock.js';
 import {logger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
 
@@ -4159,5 +4162,555 @@ describe('trace context propagation', () => {
       expect(onlySpan(ROOT_SPAN).parentSpanContext).toBeUndefined();
       warn.mockRestore();
     });
+  });
+});
+
+describe('span timestamp ordering', () => {
+  const ORDERING_ITERATIONS = 50;
+  const TEST_CACHE_METADATA: CacheMetadata = {
+    cacheName: 'projects/test/locations/us-central1/cachedContents/c1',
+    expireTime: 2000,
+    fingerprint: 'fp123',
+    invocationsUsed: 1,
+    contentsCount: 1,
+  };
+
+  function spyDriftingClocks(): void {
+    let wallMillis = 1_766_008_786_100;
+    let perfMillis = 100;
+    vi.spyOn(Date, 'now').mockImplementation(() => {
+      wallMillis += 1;
+      return wallMillis;
+    });
+    vi.spyOn(performance, 'now').mockImplementation(() => {
+      perfMillis += 0.1;
+      return perfMillis;
+    });
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  interface ToolCallSpec {
+    readonly id: string;
+    readonly name: string;
+    readonly args: Record<string, unknown>;
+  }
+
+  function spanOperation(span: ReadableSpan): string {
+    const operation = span.attributes['gen_ai.operation.name'];
+    return typeof operation === 'string' ? operation : span.name;
+  }
+
+  function assertLocalParentChildOrdering(
+    spans: readonly ReadableSpan[],
+  ): Set<string> {
+    const spansById = new Map<string, ReadableSpan>();
+    for (const span of spans) {
+      spansById.set(span.spanContext().spanId, span);
+      expect(
+        compareHrTime(span.endTime, span.startTime),
+        `${span.name} endTime ${JSON.stringify(span.endTime)} < startTime ${JSON.stringify(span.startTime)}`,
+      ).toBeGreaterThanOrEqual(0);
+    }
+
+    const pairs = new Set<string>();
+    for (const child of spans) {
+      const parentContext = child.parentSpanContext;
+      if (!parentContext || parentContext.isRemote) {
+        continue;
+      }
+      const parent = spansById.get(parentContext.spanId);
+      if (
+        !parent ||
+        parent.spanContext().traceId !== child.spanContext().traceId
+      ) {
+        continue;
+      }
+      expect(
+        compareHrTime(child.startTime, parent.startTime),
+        `${child.name} startTime ${JSON.stringify(child.startTime)} < parent ${parent.name} startTime ${JSON.stringify(parent.startTime)}`,
+      ).toBeGreaterThanOrEqual(0);
+      expect(
+        compareHrTime(child.endTime, parent.endTime),
+        `${child.name} endTime ${JSON.stringify(child.endTime)} > parent ${parent.name} endTime ${JSON.stringify(parent.endTime)}`,
+      ).toBeLessThanOrEqual(0);
+      pairs.add(`${spanOperation(child)}->${spanOperation(parent)}`);
+    }
+    return pairs;
+  }
+
+  class FastLlm extends BaseLlm {
+    private readonly toolCalls: readonly ToolCallSpec[];
+
+    constructor(
+      options: {
+        readonly toolCalls?: readonly ToolCallSpec[];
+      } = {},
+    ) {
+      super({model: 'fast-model'});
+      this.toolCalls = options.toolCalls ?? [];
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void> {
+      const hasFunctionResponse = llmRequest.contents.some((content) =>
+        content.parts?.some((part) => part.functionResponse !== undefined),
+      );
+      if (this.toolCalls.length > 0 && !hasFunctionResponse) {
+        yield {
+          content: {
+            role: 'model',
+            parts: this.toolCalls.map((toolCall) => ({
+              functionCall: {
+                id: toolCall.id,
+                name: toolCall.name,
+                args: toolCall.args,
+              },
+            })),
+          },
+          finishReason: FinishReason.STOP,
+        };
+        return;
+      }
+      yield {
+        content: {role: 'model', parts: [{text: 'done'}]},
+        finishReason: FinishReason.STOP,
+      };
+    }
+
+    override async connect(): Promise<BaseLlmConnection> {
+      throw new Error('Live connections are not supported.');
+    }
+  }
+
+  async function runOnce(
+    agent: ConstructorParameters<typeof InMemoryRunner>[0]['agent'],
+  ): Promise<readonly ReadableSpan[]> {
+    spanExporter.reset();
+    const runner = new InMemoryRunner({agent, appName: 'test-app'});
+    const session = await runner.sessionService.createSession({
+      appName: 'test-app',
+      userId: USER_ID,
+    });
+    await drain(
+      runner.runAsync({
+        userId: USER_ID,
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'hello'}]},
+      }),
+    );
+    return spanExporter.getFinishedSpans();
+  }
+
+  it('orders single-agent, tool, and merged tool spans across 50 runs', async () => {
+    const echoTool = new FunctionTool({
+      name: 'echoTool',
+      description: 'Echoes input.',
+      execute: () => ({ok: true}),
+    });
+    const singleAgent = new LlmAgent({
+      name: 'singleAgent',
+      model: new FastLlm({
+        toolCalls: [
+          {id: 'call-1', name: 'echoTool', args: {}},
+          {id: 'call-2', name: 'echoTool', args: {}},
+        ],
+      }),
+      tools: [echoTool],
+    });
+
+    const observedPairs = new Set<string>();
+    let mergedSpanCount = 0;
+    for (let i = 0; i < ORDERING_ITERATIONS; i++) {
+      const spans = await runOnce(singleAgent);
+      for (const pair of assertLocalParentChildOrdering(spans)) {
+        observedPairs.add(pair);
+      }
+      for (const span of spans) {
+        if (span.name === 'execute_tool (merged)') {
+          mergedSpanCount += 1;
+          expect(compareHrTime(span.startTime, span.endTime)).toBe(0);
+        }
+      }
+    }
+
+    expect(mergedSpanCount).toBe(ORDERING_ITERATIONS);
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('execute_tool->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders SequentialAgent parent and sub-agent spans across 50 runs', async () => {
+    const sequentialAgent = new SequentialAgent({
+      name: 'sequentialAgent',
+      subAgents: [
+        new LlmAgent({name: 'firstAgent', model: new FastLlm()}),
+        new LlmAgent({name: 'secondAgent', model: new FastLlm()}),
+      ],
+    });
+
+    const observedPairs = new Set<string>();
+    for (let i = 0; i < ORDERING_ITERATIONS; i++) {
+      const spans = await runOnce(sequentialAgent);
+      for (const pair of assertLocalParentChildOrdering(spans)) {
+        observedPairs.add(pair);
+      }
+    }
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders ParallelAgent parent and sub-agent spans across 50 runs', async () => {
+    const parallelAgent = new ParallelAgent({
+      name: 'parallelAgent',
+      subAgents: [
+        new LlmAgent({name: 'branchOne', model: new FastLlm()}),
+        new LlmAgent({name: 'branchTwo', model: new FastLlm()}),
+      ],
+    });
+
+    const observedPairs = new Set<string>();
+    for (let i = 0; i < ORDERING_ITERATIONS; i++) {
+      const spans = await runOnce(parallelAgent);
+      for (const pair of assertLocalParentChildOrdering(spans)) {
+        observedPairs.add(pair);
+      }
+    }
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders Workflow node, agent, and inference spans across 50 runs', async () => {
+    const stepNode = new FunctionNode('stepNode', () => 'step-output');
+    const workflowAgent = new LlmAgent({
+      name: 'workflowAgent',
+      model: new FastLlm(),
+    });
+    const orderWorkflow = new Workflow({
+      name: 'orderWorkflow',
+      edges: [['START', stepNode, workflowAgent]],
+    });
+
+    const observedPairs = new Set<string>();
+    for (let i = 0; i < ORDERING_ITERATIONS; i++) {
+      const spans = await runOnce(orderWorkflow);
+      for (const pair of assertLocalParentChildOrdering(spans)) {
+        observedPairs.add(pair);
+      }
+    }
+
+    expect(observedPairs).toContain('invoke_node->invoke_workflow');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+  });
+
+  it.each<{
+    readonly label: string;
+    readonly expectedPair: string;
+    readonly expectZeroDurationSpan?: string;
+    readonly run: () => Promise<void>;
+  }>([
+    {
+      label: 'invoke_workflow via recordWorkflowInvocation',
+      expectedPair: 'invoke_workflow->invoke_agent',
+      run: async () => {
+        const parentAgent = new LlmAgent({name: 'parentAgent'});
+        const nestedWorkflow = new Workflow({
+          name: 'nestedWorkflow',
+          edges: [['START', new FunctionNode('noopNode', () => 'ok')]],
+        });
+        await drain(
+          recordAgentInvocation(
+            {agent: parentAgent, invocationContext: createInvocationContext()},
+            async function* () {
+              yield* [];
+              const scope = recordWorkflowInvocation({
+                workflow: nestedWorkflow,
+                sessionId: SESSION_ID,
+              });
+              scope.run(() => {});
+              scope.end();
+            },
+          ),
+        );
+      },
+    },
+    {
+      label: 'invoke_agent via recordAgentInvocation',
+      expectedPair: 'invoke_agent->invoke_workflow',
+      run: async () => {
+        const parentWorkflow = new Workflow({
+          name: 'parentWorkflow',
+          edges: [['START', new FunctionNode('noopNode', () => 'ok')]],
+        });
+        const childAgent = new LlmAgent({name: 'childAgent'});
+        await drain(
+          recordInvocation(
+            {entrypoint: parentWorkflow, sessionId: SESSION_ID},
+            async function* () {
+              yield* [];
+              await drain(
+                recordAgentInvocation(
+                  {
+                    agent: childAgent,
+                    invocationContext: createInvocationContext(),
+                  },
+                  async function* () {
+                    yield* [];
+                  },
+                ),
+              );
+            },
+          ),
+        );
+      },
+    },
+    {
+      label: 'generate_content via recordInference',
+      expectedPair: 'generate_content->invoke_agent',
+      run: async () => {
+        const parentAgent = new LlmAgent({name: 'parentAgent'});
+        const params = inferenceParams();
+        await drain(
+          recordAgentInvocation(
+            {agent: parentAgent, invocationContext: params.invocationContext},
+            async function* () {
+              yield* [];
+              await drain(
+                recordInference(params, () =>
+                  streamOf([
+                    textResponse('done', {finishReason: FinishReason.STOP}),
+                  ]),
+                ),
+              );
+            },
+          ),
+        );
+      },
+    },
+    {
+      label: 'execute_tool via recordToolExecution',
+      expectedPair: 'execute_tool->invoke_agent',
+      run: async () => {
+        const parentAgent = new LlmAgent({name: 'parentAgent'});
+        const echoTool = new FunctionTool({
+          name: 'echoTool',
+          description: 'Echoes input.',
+          execute: () => ({ok: true}),
+        });
+        await drain(
+          recordAgentInvocation(
+            {agent: parentAgent, invocationContext: createInvocationContext()},
+            async function* () {
+              yield* [];
+              await recordToolExecution(
+                {
+                  tool: echoTool,
+                  args: {},
+                  invocationContext: createInvocationContext(),
+                },
+                async () => ({ok: true}),
+              );
+            },
+          ),
+        );
+      },
+    },
+    {
+      label: 'invoke_node via recordNodeInvocation',
+      expectedPair: 'invoke_node->invoke_workflow',
+      run: async () => {
+        const stepNode = new FunctionNode('stepNode', () => 'ok');
+        const parentWorkflow = new Workflow({
+          name: 'parentWorkflow',
+          edges: [['START', stepNode]],
+        });
+        await drain(
+          recordInvocation(
+            {entrypoint: parentWorkflow, sessionId: SESSION_ID},
+            async function* () {
+              yield* [];
+              const scope = recordNodeInvocation({
+                node: stepNode,
+                nodeName: 'stepNode',
+                sessionId: SESSION_ID,
+              });
+              scope.run(() => {});
+              scope.end();
+            },
+          ),
+        );
+      },
+    },
+    {
+      label: 'send_data via recordSendData',
+      expectedPair: 'send_data->invoke_agent',
+      run: async () => {
+        const parentAgent = new LlmAgent({name: 'parentAgent'});
+        const invocationContext = createInvocationContext();
+        await drain(
+          recordAgentInvocation(
+            {agent: parentAgent, invocationContext},
+            async function* () {
+              yield* [];
+              await recordSendData(
+                {
+                  invocationContext,
+                  eventId: EVENT_ID,
+                  data: [{role: 'user', parts: [{text: 'hi'}]}],
+                },
+                async () => {},
+              );
+            },
+          ),
+        );
+      },
+    },
+    {
+      label: 'compact_events via recordCompaction',
+      expectedPair: 'compact_events->invoke_agent',
+      run: async () => {
+        const parentAgent = new LlmAgent({name: 'parentAgent'});
+        const invocationContext = createInvocationContext();
+        await drain(
+          recordAgentInvocation(
+            {agent: parentAgent, invocationContext},
+            async function* () {
+              yield* [];
+              await recordCompaction(
+                {
+                  invocationContext,
+                  trigger: ContextCompactionTrigger.AgentControlled,
+                },
+                async () => {},
+              );
+            },
+          ),
+        );
+      },
+    },
+    {
+      label: 'handle_context_caching via recordContextCaching',
+      expectedPair: 'handle_context_caching->invoke_agent',
+      run: async () => {
+        const parentAgent = new LlmAgent({name: 'parentAgent'});
+        await drain(
+          recordAgentInvocation(
+            {agent: parentAgent, invocationContext: createInvocationContext()},
+            async function* () {
+              yield* [];
+              await recordContextCaching(async () => TEST_CACHE_METADATA);
+            },
+          ),
+        );
+      },
+    },
+    {
+      label: 'create_cache via recordCacheCreation',
+      expectedPair: 'create_cache->handle_context_caching',
+      run: async () => {
+        await recordContextCaching(() =>
+          recordCacheCreation(
+            {cacheContentsCount: 1, model: MODEL, ttlSeconds: 600},
+            async () => TEST_CACHE_METADATA,
+          ),
+        );
+      },
+    },
+    {
+      label: 'execute_tool (merged) via recordMergedToolCalls',
+      expectedPair: 'execute_tool->invoke_agent',
+      expectZeroDurationSpan: 'execute_tool (merged)',
+      run: async () => {
+        const parentAgent = new LlmAgent({name: 'parentAgent'});
+        await drain(
+          recordAgentInvocation(
+            {agent: parentAgent, invocationContext: createInvocationContext()},
+            async function* () {
+              yield* [];
+              recordMergedToolCalls({responseEventId: 'merged-event-id'});
+            },
+          ),
+        );
+      },
+    },
+  ])(
+    'deterministically orders $label when Date.now advances faster than performance.now',
+    async ({expectedPair, expectZeroDurationSpan, run}) => {
+      spyDriftingClocks();
+      spanExporter.reset();
+      await run();
+
+      const spans = spanExporter.getFinishedSpans();
+      expect(spans).toHaveLength(2);
+      const observedPairs = assertLocalParentChildOrdering(spans);
+      expect(observedPairs).toContain(expectedPair);
+      if (expectZeroDurationSpan !== undefined) {
+        const mergedSpan = onlySpan(expectZeroDurationSpan);
+        expect(compareHrTime(mergedSpan.startTime, mergedSpan.endTime)).toBe(0);
+      }
+    },
+  );
+
+  it('deterministically orders Workflow, agent, inference, tool, and merged tool spans when Date.now advances faster than performance.now', async () => {
+    spyDriftingClocks();
+    const echoTool = new FunctionTool({
+      name: 'echoTool',
+      description: 'Echoes input.',
+      execute: () => ({ok: true}),
+    });
+    const stepNode = new FunctionNode('stepNode', () => 'step-output');
+    const workflowAgent = new LlmAgent({
+      name: 'workflowAgent',
+      model: new FastLlm({
+        toolCalls: [
+          {id: 'call-1', name: 'echoTool', args: {}},
+          {id: 'call-2', name: 'echoTool', args: {}},
+        ],
+      }),
+      tools: [echoTool],
+    });
+    const deterministicWorkflow = new Workflow({
+      name: 'deterministicWorkflow',
+      edges: [['START', stepNode, workflowAgent]],
+    });
+
+    const spans = await runOnce(deterministicWorkflow);
+    const observedPairs = assertLocalParentChildOrdering(spans);
+    expect(observedPairs).toContain('invoke_node->invoke_workflow');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('execute_tool->invoke_agent');
+    const mergedSpan = onlySpan('execute_tool (merged)');
+    expect(compareHrTime(mergedSpan.startTime, mergedSpan.endTime)).toBe(0);
+  });
+
+  it('aligns a non-ADK child span started at the ADK root boundary', async () => {
+    const entrypoint = new LlmAgent({name: 'rootBoundaryAgent'});
+
+    for (let i = 0; i < ORDERING_ITERATIONS; i++) {
+      spanExporter.reset();
+      await drain(
+        recordInvocation(
+          {entrypoint, sessionId: SESSION_ID},
+          async function* () {
+            yield* [];
+            trace.getTracer('test').startSpan('custom_child').end();
+          },
+        ),
+      );
+      const rootSpan = onlySpan('invoke_workflow rootBoundaryAgent');
+      const childSpan = onlySpan('custom_child');
+      expect(
+        compareHrTime(childSpan.startTime, rootSpan.startTime),
+      ).toBeGreaterThanOrEqual(0);
+    }
   });
 });
