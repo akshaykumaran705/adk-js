@@ -27,6 +27,7 @@ import {
   Blob as GenaiBlob,
   GenerateContentConfig,
   Modality,
+  type ProactivityConfig,
   Schema,
   Type,
 } from '@google/genai';
@@ -43,6 +44,10 @@ const OUTPUT_SCHEMA: Schema = {
   type: Type.OBJECT,
   properties: {answer: {type: Type.STRING}},
 };
+
+interface ProactivityConfigWithVideo extends ProactivityConfig {
+  proactiveVideo?: boolean;
+}
 
 class TestLlmConnection implements BaseLlmConnection {
   async sendHistory(_history: Content[]): Promise<void> {}
@@ -822,6 +827,201 @@ describe('BasicLlmRequestProcessor', () => {
           expect(llmRequest.config?.responseSchema).toBeUndefined();
           expect(llmRequest.config?.responseMimeType).toBeUndefined();
         }
+      },
+    );
+  });
+
+  describe('liveConnectConfig affective dialog and proactivity gating', () => {
+    it.each(['gemini-2.5-flash-live', 'gemini-live-2.5-flash-native-audio'])(
+      'preserves enableAffectiveDialog and proactivity on Gemini 2.5 Live model %s',
+      async (model) => {
+        const agent = new LlmAgent({
+          name: 'testAgent',
+          model: new TestLlmModel({model}),
+        });
+        const proactivity: ProactivityConfig = {proactiveAudio: true};
+        const llmRequest = makeLlmRequest();
+
+        await runProcessor(
+          createMockInvocationContext(
+            agent,
+            createRunConfig({
+              enableAffectiveDialog: true,
+              proactivity,
+            }),
+          ),
+          llmRequest,
+        );
+
+        expect(llmRequest.liveConnectConfig.enableAffectiveDialog).toBe(true);
+        expect(llmRequest.liveConnectConfig.proactivity).toEqual({
+          proactiveAudio: true,
+        });
+      },
+    );
+
+    it.each(['gemini-3.5-flash-live-preview', 'gemini-3.8-live'])(
+      'drops enableAffectiveDialog and all proactivity fields on Gemini 3.x Live model %s',
+      async (model) => {
+        const agent = new LlmAgent({
+          name: 'testAgent',
+          model: new TestLlmModel({model}),
+        });
+        const proactivity: ProactivityConfigWithVideo = {
+          proactiveAudio: true,
+          proactiveVideo: true,
+        };
+        const runConfig = createRunConfig({
+          enableAffectiveDialog: true,
+          proactivity,
+        });
+        const llmRequest = makeLlmRequest();
+
+        await runProcessor(
+          createMockInvocationContext(agent, runConfig),
+          llmRequest,
+        );
+
+        expect(
+          llmRequest.liveConnectConfig.enableAffectiveDialog,
+        ).toBeUndefined();
+        expect(llmRequest.liveConnectConfig.proactivity).toBeUndefined();
+        expect(runConfig.proactivity).toEqual({
+          proactiveAudio: true,
+          proactiveVideo: true,
+        });
+      },
+    );
+
+    it.each([
+      'gemini-3.5-flash-live-preview',
+      'gemini-4-live',
+      'gemini-flash-live-preview',
+    ])(
+      'clears createRunConfig default enableAffectiveDialog false on %s',
+      async (model) => {
+        const agent = new LlmAgent({
+          name: 'testAgent',
+          model: new TestLlmModel({model}),
+        });
+        const runConfig = createRunConfig();
+        expect(runConfig.enableAffectiveDialog).toBe(false);
+        const llmRequest = makeLlmRequest();
+
+        await runProcessor(
+          createMockInvocationContext(agent, runConfig),
+          llmRequest,
+        );
+
+        expect(
+          llmRequest.liveConnectConfig.enableAffectiveDialog,
+        ).toBeUndefined();
+      },
+    );
+
+    it.each(['gemini-4-live', 'gemini-flash-live-preview'])(
+      'drops enableAffectiveDialog and collapses proactivity to undefined when only proactiveAudio is set on %s',
+      async (model) => {
+        const agent = new LlmAgent({
+          name: 'testAgent',
+          model: new TestLlmModel({model}),
+        });
+        const onlyAudioFalse: ProactivityConfig = {proactiveAudio: false};
+        const audioWithUndefinedVideo: ProactivityConfigWithVideo = {
+          proactiveAudio: true,
+          proactiveVideo: undefined,
+        };
+
+        for (const proactivity of [onlyAudioFalse, audioWithUndefinedVideo]) {
+          const runConfig = createRunConfig({
+            enableAffectiveDialog: true,
+            proactivity,
+          });
+          const llmRequest = makeLlmRequest();
+
+          await runProcessor(
+            createMockInvocationContext(agent, runConfig),
+            llmRequest,
+          );
+
+          expect(
+            llmRequest.liveConnectConfig.enableAffectiveDialog,
+          ).toBeUndefined();
+          expect(llmRequest.liveConnectConfig.proactivity).toBeUndefined();
+        }
+        expect(onlyAudioFalse).toEqual({proactiveAudio: false});
+        expect(audioWithUndefinedVideo).toEqual({
+          proactiveAudio: true,
+          proactiveVideo: undefined,
+        });
+      },
+    );
+
+    it.each(['gemini-4-live', 'gemini-flash-live-preview'])(
+      'strips only proactiveAudio while preserving other defined proactivity fields on %s',
+      async (model) => {
+        const agent = new LlmAgent({
+          name: 'testAgent',
+          model: new TestLlmModel({model}),
+        });
+
+        for (const proactiveVideo of [true, false]) {
+          const proactivity: ProactivityConfigWithVideo = {
+            proactiveAudio: false,
+            proactiveVideo,
+          };
+          const runConfig = createRunConfig({
+            enableAffectiveDialog: true,
+            proactivity,
+          });
+          const llmRequest = makeLlmRequest();
+
+          await runProcessor(
+            createMockInvocationContext(agent, runConfig),
+            llmRequest,
+          );
+
+          expect(
+            llmRequest.liveConnectConfig.enableAffectiveDialog,
+          ).toBeUndefined();
+          expect(llmRequest.liveConnectConfig.proactivity).toEqual({
+            proactiveVideo,
+          });
+          expect(llmRequest.liveConnectConfig.proactivity).not.toBe(
+            proactivity,
+          );
+          expect(
+            llmRequest.liveConnectConfig.proactivity !== undefined &&
+              'proactiveAudio' in llmRequest.liveConnectConfig.proactivity,
+          ).toBe(false);
+          expect(runConfig.proactivity).toEqual({
+            proactiveAudio: false,
+            proactiveVideo,
+          });
+        }
+      },
+    );
+
+    it.each(['gemini-3.5-flash-live-preview', 'gemini-4-live'])(
+      'clears stale enableAffectiveDialog and proactivity already on liveConnectConfig for %s',
+      async (model) => {
+        const agent = new LlmAgent({
+          name: 'testAgent',
+          model: new TestLlmModel({model}),
+        });
+        const llmRequest = makeLlmRequest();
+        llmRequest.liveConnectConfig.enableAffectiveDialog = true;
+        llmRequest.liveConnectConfig.proactivity = {proactiveAudio: true};
+
+        await runProcessor(
+          createMockInvocationContext(agent, createRunConfig()),
+          llmRequest,
+        );
+
+        expect(
+          llmRequest.liveConnectConfig.enableAffectiveDialog,
+        ).toBeUndefined();
+        expect(llmRequest.liveConnectConfig.proactivity).toBeUndefined();
       },
     );
   });

@@ -4,12 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GenerateContentConfig} from '@google/genai';
+import type {GenerateContentConfig, ProactivityConfig} from '@google/genai';
 import {isPlainObject} from 'lodash-es';
 
 import {Event} from '../../events/event.js';
 import {isBaseLlm} from '../../models/base_llm.js';
 import {LlmRequest, setOutputSchema} from '../../models/llm_request.js';
+import {isGemini3xLive, isGemini4OrNewerLive} from '../../utils/model_name.js';
 import {canUseOutputSchemaWithTools} from '../../utils/output_schema_utils.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent, LlmAgent} from '../llm_agent.js';
@@ -89,6 +90,19 @@ function needsOutputSchemaToolCheck(
     isStructuredOutputTurn(agent, invocationContext) &&
     hasRequestTools(agent, llmRequest)
   );
+}
+
+/**
+ * Returns a shallow copy of `proactivity` without `proactiveAudio`, or
+ * `undefined` when no other non-nullish properties remain.
+ */
+function stripProactiveAudio(
+  proactivity: ProactivityConfig,
+): ProactivityConfig | undefined {
+  const {proactiveAudio: _omitted, ...remaining} = proactivity;
+  return Object.values(remaining).some((value) => value != null)
+    ? remaining
+    : undefined;
 }
 
 /**
@@ -194,9 +208,22 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
       }
       llmRequest.liveConnectConfig.realtimeInputConfig =
         runConfig.realtimeInputConfig;
-      llmRequest.liveConnectConfig.enableAffectiveDialog =
-        runConfig.enableAffectiveDialog;
-      llmRequest.liveConnectConfig.proactivity = runConfig.proactivity;
+      const isGemini3OrNewerLive = isGemini3xLive(llmRequest.model);
+      llmRequest.liveConnectConfig.enableAffectiveDialog = isGemini3OrNewerLive
+        ? undefined
+        : runConfig.enableAffectiveDialog;
+      if (!isGemini3OrNewerLive) {
+        llmRequest.liveConnectConfig.proactivity = runConfig.proactivity;
+      } else if (
+        runConfig.proactivity &&
+        isGemini4OrNewerLive(llmRequest.model)
+      ) {
+        llmRequest.liveConnectConfig.proactivity = stripProactiveAudio(
+          runConfig.proactivity,
+        );
+      } else {
+        llmRequest.liveConnectConfig.proactivity = undefined;
+      }
       llmRequest.liveConnectConfig.sessionResumption =
         runConfig.sessionResumption
           ? {...runConfig.sessionResumption}
